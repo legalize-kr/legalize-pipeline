@@ -50,6 +50,12 @@ Earlier text remains in Git history.
 A full fetch also collects `nw=1` without a date or kind filter.
 This response includes historical rows, so only rows marked `현행` select a current revision.
 Explicit repeals are recorded as exclusions.
+While the current list still selects a predecessor, both inventories can supply a later repeal.
+The collector checks that its issue and effective dates have arrived in Korea and requests both details again.
+It excludes a sole listed predecessor when both details say `N`, the sole competing revision confirms
+the listed repeal and dates, and both identifiers match their listings. The exclusion records the
+repeal serial and the predecessor in `listed_serial`. A live `Y` on the predecessor retains it.
+An unavailable repeal or a conflicting detail stops the update before the selection is replaced.
 The pipeline saves `.cache/admrule/current_snapshot.json` after all selected details are available.
 Its schema contains `schema_version: 1`, `observed_on` (KST date), `rules` (ID to serial), `excluded`, `supplemental`, and `conflicts`.
 A missing search row does not prove repeal.
@@ -63,7 +69,7 @@ It preserves cached XML and publication history and retries the excluded detail 
 This exclusion does not establish legal repeal.
 A no-result response for a listed current rule still stops the update.
 API errors or unexpected response roots stop this recheck without replacing the selection.
-`conflicts` records selected rows whose cached detail still says `N`. The selection preserves these rows instead of silently dropping them.
+`conflicts` records selected rows whose detail still says `N` without a confirmed repeal.
 The selection follows the API classification. It does not infer legal validity from an effective date alone.
 If the current list selects an older revision than the history list, previous snapshot, or published tree, the pipeline rechecks the competing details before saving a snapshot.
 A unique live current revision can replace the listed revision once its effective date has arrived.

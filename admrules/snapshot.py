@@ -7,6 +7,7 @@ import subprocess
 from collections.abc import Callable, Set
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime
+from itertools import chain
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -71,8 +72,7 @@ def write_current_snapshot(entries: list[dict], history_entries: list[dict] | No
         else:
             serial = next(iter(candidates))
         entry = candidates[serial]
-        if is_repeal_revision({"제개정구분": entry.get("제개정구분명", ""),
-                               "제개정구분코드": entry.get("제개정구분코드", "")}):
+        if _listed_repeal(entry):
             excluded.append({"id": identity, "serial": serial, "reason": "repeal"})
             continue
         raw = cache.get_detail(serial)
@@ -89,8 +89,6 @@ def write_current_snapshot(entries: list[dict], history_entries: list[dict] | No
             changed_metadata.add(identity)
         rules[identity] = serial
         selected_dates[identity] = _source_date(metadata, "발령일자")
-    if not rules:
-        raise RuntimeError("Empty current admrule selection")
 
     # Review newer revisions even when the current list already contains this ID.
     later = {}
@@ -139,17 +137,40 @@ def write_current_snapshot(entries: list[dict], history_entries: list[dict] | No
         key = (str(entry.get("발령일자", "")).replace("-", "").replace(".", ""), int(serial))
         if identity not in latest or key > latest[identity][0]:
             latest[identity] = (key, serial)
+
+    # nw=1 can list a repeal outside the daily issue window alongside its predecessor.
+    repeals = {}
+    for entry in chain(entries, history_entries or ()):
+        identity = entry.get("행정규칙ID")
+        selected_on = selected_dates.get(identity)
+        if not selected_on or not _listed_repeal(entry):
+            continue
+        serial = entry.get("행정규칙일련번호", "")
+        issued = _source_date(entry, "발령일자")
+        effective = _source_date(entry, "시행일자")
+        if (serial.isascii() and serial.isdecimal() and serial not in grouped[identity]
+                and issued and selected_on < issued <= observed_on
+                and effective and effective <= observed_on):
+            later.setdefault(identity, set()).add(serial)
+            repeals.setdefault(identity, {})[serial] = (issued, effective)
+
     for identity, serials in sorted(later.items()):
         listed_serial = rules[identity]
-        rules[identity] = _resolve_later_revisions(
+        selected = _resolve_later_revisions(
             identity, listed_serial, serials, selected_dates[identity], observed_on, excluded,
-            single_listing=len(grouped[identity]) == 1,
+            single_listing=len(grouped[identity]) == 1, repeals=repeals.get(identity, {}),
         )
-        if rules[identity] != listed_serial:
+        if selected is None:
+            del rules[identity]
+            continue
+        rules[identity] = selected
+        if selected != listed_serial:
             conflicts.append({"id": identity, "serial": rules[identity], "listed_serial": listed_serial,
                               "reason": "older_current_list_revision"})
             logger.warning("Current list selects older admrule %s/%s; live detail confirms %s",
                            identity, listed_serial, rules[identity])
+    if not rules:
+        raise RuntimeError("Empty current admrule selection")
 
     supplemental = []
     for identity, (_, serial) in sorted(latest.items()):
@@ -221,16 +242,22 @@ def _source_date(metadata: dict, field: str) -> date | None:
         return None
 
 
+def _listed_repeal(entry: dict) -> bool:
+    return is_repeal_revision({"제개정구분": entry.get("제개정구분명", entry.get("제개정구분", "")),
+                               "제개정구분코드": entry.get("제개정구분코드", "")})
+
+
 def _is_later_revision(metadata: dict, selected_on: date, observed_on: date) -> bool:
     issued = _source_date(metadata, "발령일자")
     effective = _source_date(metadata, "시행일자")
     return (issued is not None and selected_on < issued <= observed_on
             and (effective is None or effective <= observed_on)
-            and not is_repeal_revision(metadata))
+            and not _listed_repeal(metadata))
 
 
 def _resolve_later_revisions(identity: str, listed: str, candidates: set[str], selected_on: date,
-                             observed_on: date, excluded: list[dict], *, single_listing: bool) -> str:
+                             observed_on: date, excluded: list[dict], *, single_listing: bool,
+                             repeals: dict[str, tuple[date, date]]) -> str | None:
     from .api_client import NoResultError, get_admrule_detail
     from .import_admrules import metadata_from_raw
 
@@ -240,7 +267,7 @@ def _resolve_later_revisions(identity: str, listed: str, candidates: set[str], s
         try:
             raw = get_admrule_detail(serial, refresh=True)
         except NoResultError:
-            if serial == listed:
+            if serial == listed or serial in repeals:
                 raise
             unavailable += 1
             excluded.append({"id": identity, "serial": serial, "reason": "live_detail_no_result"})
@@ -254,6 +281,16 @@ def _resolve_later_revisions(identity: str, listed: str, candidates: set[str], s
             raise SourceChanged(f"Current admrule revision conflict: {identity}/{serial}: unknown live status")
         if serial == listed and is_repeal_revision(metadata):
             raise SourceChanged(f"Current admrule revision conflict: {identity}/{serial}: listed detail is a repeal")
+        if serial == listed and repeals and _source_date(metadata, "발령일자") != selected_on:
+            raise SourceChanged(f"Current admrule issue date changed: {identity}/{serial}")
+        if serial in repeals:
+            dates = (_source_date(metadata, "발령일자"), _source_date(metadata, "시행일자"))
+            if not is_repeal_revision(metadata) or dates != repeals[serial]:
+                raise SourceChanged(f"Admrule repeal differs from listing: {identity}/{serial}")
+            # The listing was checked first. Keep a live Y or fail on competing revisions.
+            if single_listing and len(candidates) == 1 and not current and status == "N":
+                excluded.append({"id": identity, "serial": serial, "listed_serial": listed, "reason": "repeal"})
+                return None
         if status == "Y" and (serial == listed or _is_later_revision(metadata, selected_on, observed_on)):
             current.append(serial)
     # Withdrawn XML on a persistent runner cannot veto the sole live listing.

@@ -68,6 +68,87 @@ def test_repeal_reenact_writes_body(tmp_path, monkeypatch):
     assert len(list((tmp_path / "out").rglob("본문.md"))) == 1
 
 
+@pytest.mark.parametrize("entrypoint", ["full", "daily"])
+def test_effective_repeal_supersedes_stale_listing_but_preserves_issued_history(tmp_path, monkeypatch, entrypoint):
+    from admrules import api_client, weekend
+
+    monkeypatch.setattr(cache, "CACHE_DIR", tmp_path / "cache")
+    monkeypatch.setattr(fetch_cache, "record_requests", lambda *args, **kwargs: None)
+    cache.put_detail("1", detail("1"))  # Previously current, still cached as Y.
+    cache.put_detail("2", detail("2", issue="20240201", effective="20240301", status="N",
+                                 amendment="폐지", code="200404"))
+    cache.put_detail("3", detail("3", name="별도 규정").replace(b">123<", b">456<"))
+    listed = [source_row("1"), source_row("3", 행정규칙ID="456")]
+    repeal = source_row("2", 현행연혁구분="연혁", 발령일자="20240201", 시행일자="20240301",
+                        제개정구분명="폐지", 제개정구분코드="200404")
+    repo = tmp_path / "repo"
+    init_repo(repo)
+    assert import_from_cache(repo, commit=True)["committed"] == 3
+    before = weekend.git(repo, "rev-parse", "HEAD")
+    calls = []
+
+    def live(serial, *, refresh):
+        assert refresh
+        calls.append(serial)
+        if serial == "1":
+            cache.put_detail(serial, detail(serial, status="N"))
+        return cache.get_detail(serial)
+
+    monkeypatch.setattr(api_client, "get_admrule_detail", live)
+    if entrypoint == "full":
+        monkeypatch.setattr(fetch_cache, "fetch_all_current",
+                            lambda **kw: listed if kw.get("history") is False else [*listed, repeal])
+        fetch_cache.refresh(published_repo=repo, workers=1, skip_quota_check=True)
+    else:
+        # The current inventory also carries history outside the daily issue window.
+        monkeypatch.setattr(update, "fetch_all_current",
+                            lambda **kw: [] if "date_range" in kw else [*listed, repeal])
+        update.run(repo=repo, workers=1, commit=True)
+    result = snapshot.load_current_snapshot()
+    assert result["rules"] == {"456": "3"}
+    assert result["required_body_ids"] == ["456"]
+    assert result["excluded"] == [{"id": "123", "serial": "2", "listed_serial": "1", "reason": "repeal"}]
+    assert result["conflicts"] == []
+    assert {"1", "2"} <= set(calls)
+    assert weekend.git(repo, "rev-parse", "HEAD") == before
+    assert cache.get_detail("1") and cache.get_detail("2")
+    assert validate_current_snapshot(repo, cache.CACHE_DIR / snapshot.SNAPSHOT_NAME) == []
+
+
+@pytest.mark.parametrize("case", [
+    "live_current", "future", "missing_date", "changed_detail", "changed_predecessor", "re_enactment", "unavailable",
+])
+def test_unconfirmed_repeal_cannot_remove_a_listing(tmp_path, monkeypatch, case):
+    from admrules import api_client
+
+    monkeypatch.setattr(cache, "CACHE_DIR", tmp_path / "cache")
+    cache.put_detail("1", detail("1"))
+    listed = [source_row("1")]
+    original = snapshot.write_current_snapshot(listed, history_entries=[])
+    effective = {"future": "20990101", "missing_date": ""}.get(case, "20240301")
+    repeal = source_row("2", 현행연혁구분="연혁", 발령일자="20240201", 시행일자=effective,
+                        제개정구분명="타법폐지", 제개정구분코드="200410")
+
+    def live(serial, *, refresh):
+        if serial == "1":
+            return detail("1", status="Y" if case == "live_current" else "N",
+                          issue="20240401" if case == "changed_predecessor" else "20240101")
+        if case == "unavailable":
+            raise api_client.NoResultError("unavailable", {serial})
+        if case == "re_enactment":
+            return detail("2", status="N", amendment="폐지제정", code="200407", issue="20240201", effective=effective)
+        return detail("2", status="N", amendment="타법폐지", code="200410", issue="20240201",
+                      effective="20240401" if case == "changed_detail" else effective)
+
+    monkeypatch.setattr(api_client, "get_admrule_detail", live)
+    if case in {"changed_detail", "changed_predecessor", "re_enactment", "unavailable"}:
+        with pytest.raises(api_client.SourceChanged):
+            snapshot.write_current_snapshot(listed, history_entries=[repeal])
+        assert snapshot.load_current_snapshot() == original
+    else:
+        assert snapshot.write_current_snapshot(listed, history_entries=[repeal])["rules"] == {"123": "1"}
+
+
 def test_repeal_without_predecessor_preserves_publication_in_git(tmp_path, monkeypatch):
     monkeypatch.setattr(cache, "CACHE_DIR", tmp_path / "cache")
     cache.put_detail("1", detail("1", status="N", amendment="폐지", code="200404"))
