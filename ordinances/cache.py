@@ -108,6 +108,16 @@ def put_history_entries(entries: list[dict]) -> None:
     )
 
 
+def load_unresolved() -> dict[str, dict]:
+    path = CACHE_DIR / "unresolved_history.json"
+    return json.loads(path.read_bytes()) if path.exists() else {}
+
+
+def save_unresolved(records: dict[str, dict]) -> None:
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    atomic_write_text(CACHE_DIR / "unresolved_history.json", json.dumps(records, indent=2) + "\n")
+
+
 def _no_result_serials_path() -> Path:
     return CACHE_DIR / _NO_RESULT_SERIALS_FILENAME
 

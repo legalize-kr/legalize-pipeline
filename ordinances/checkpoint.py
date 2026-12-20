@@ -58,3 +58,12 @@ def mark_detail_processed(ordinance_id: str) -> None:
 
 def get_processed_ids() -> set[str]:
     return set(load().get("processed_ids", []))
+
+
+def clear_processed(serials: set[str]) -> None:
+    with _LOCK:
+        data = load()
+        processed = data.get("processed_ids", [])
+        if serials.intersection(processed):
+            data["processed_ids"] = [s for s in processed if s not in serials]
+            _write(data)

@@ -37,7 +37,7 @@ def test_historical_admrule_errors_without_live_evidence_are_failures(monkeypatc
     processed.assert_not_called()
 
 
-def test_revalidated_ordinance_errors_remain_quarantined_and_expire(monkeypatch):
+def test_only_revalidated_malformed_xml_remains_quarantined(monkeypatch):
     records = _records("ordin")
     allowlist = ordinances.detail_failure_allowlist
     allowlist.load_allowlist.cache_clear()
@@ -52,10 +52,13 @@ def test_revalidated_ordinance_errors_remain_quarantined_and_expire(monkeypatch)
         error = RuntimeError(record["error"])
         monkeypatch.setattr(ordinances, "get_ordinance_detail", Mock(side_effect=error))
         ordinances._fetch_detail_task(record["id"], serial, counter, Mock())
+        if record["error_type"] == "RuntimeError":
+            assert serial not in allowlist.load_allowlist()
         assert allowlist.accepted_entry(serial, error, today=date(2027, 1, 31)) is None
         assert allowlist.accepted_entry(serial, RuntimeError("new failure")) is None
+    malformed = sum(record["error_type"] == "ParseError" for record in records)
     assert counter.snapshot_all() == {
-        "cached": 0, "fetched": 0, "errors": 0, "known_failures": len(records),
+        "cached": 0, "fetched": 0, "errors": len(records) - malformed, "known_failures": malformed,
     }
     processed.assert_not_called()
 

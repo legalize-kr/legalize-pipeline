@@ -52,6 +52,16 @@ def test_daily_cache_refresh_resumes_bounded_ordinance_history_backfill():
     assert gate < upload < report
 
 
+def test_ordinance_refresh_verifies_the_full_published_history():
+    workflow = yaml.load(Path(".github/workflows/daily-cache-refresh.yml").read_text(), Loader=yaml.BaseLoader)
+    steps = workflow["jobs"]["refresh"]["steps"]
+    checkout = next(step["with"] for step in steps
+                    if step.get("with", {}).get("repository") == "legalize-kr/ordinance-kr")
+    assert checkout["fetch-depth"] == "0"
+    fetch = next(step for step in steps if step.get("id") == "fetch_ordinances")
+    assert f'--published-repo "$GITHUB_WORKSPACE/{checkout["path"]}"' in fetch["run"]
+
+
 def test_daily_ordinance_update_still_updates_validates_and_pushes():
     text = Path(".github/workflows/daily-ordinance-update.yml").read_text(encoding="utf-8")
 

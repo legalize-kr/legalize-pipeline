@@ -168,6 +168,7 @@ LEGALIZE-KR-WORKSPACE-ROOT/
     ordinance/{자치법규ID}.xml          # 기존 현행 자치법규 상세 XML
     ordinance/history/{자치법규일련번호}.xml  # 자치법규 연혁 상세 XML
     ordinance/ordinance_history_entries.json  # nw=2 전체 연혁 목록
+    ordinance/unresolved_history.json  # 검증된 원천 CDATA 오류와 마지막 확인 시각
     ordinance/_no_result_serials.txt    # 상세 API가 404를 반환한 연혁 일련번호
     images/                       # 이미지 캐시
     .checkpoint.json              # 법령 처리 상태
@@ -290,6 +291,20 @@ ORDINANCE_KR_REPO=/path/to/ordinance-kr
 - **판례 긴 파일명 capping**: 형사 병합/분리 판결은 `사건번호` 한 필드에 수십~수백 개 사건번호를 쉼표로 나열하는 경우가 있어, 그대로 파일명으로 쓰면 macOS APFS의 `NAME_MAX=255 bytes` 제한을 초과해 `git checkout`이 실패한다. `precedents/converter.py`의 `cap_filename_bytes`가 파일명 stem을 UTF-8 기준 180바이트로 cap하고, 잘린 경우 `_{판례일련번호}`를 접미사로 붙여 고유성을 보존한다. `compiler-for-precedent`(Rust 재구현)도 동일한 로직을 갖는다.
 
 ## 자치법규 업데이트 실패 처리
+
+`python -m ordinances.fetch_cache --history --published-repo ../ordinance-kr`은 새로 조회한 전체 연혁에서 과거 판본의 원천 오류를 확인합니다.
+발행 이력은 전체 체크아웃의 HEAD를 읽으며 기본 경로는 `ORDINANCE_KR_REPO`입니다.
+상세 조회가 HTTP 200으로 같은 XHTML 오류 페이지를 연속 두 번 반환하고, 서버가 요청한 판본의 CDATA에서 XML 금지 문자를 보고했을 때만 원천 오류 후보로 분류합니다.
+현행·기발행·폐지·발행 보류 판본과 기존 상세 XML은 자동 보류하지 않습니다. 부분 조회와 `--skip-list`, 일일 발행에서도 이 오류는 실패로 처리합니다.
+
+현행 목록과 후속 판본 원문을 확인하고 같은 기관의 다른 법규를 대조합니다. 같은 공포일의 대조군이 없으면 같은 종류에서 공포일이 가장 가까운 판본을 확인합니다.
+현행이나 더 늦은 판본이 없는 단독 연혁과 같은 날 폐지된 판본은 ID 조회의 명시적 부재 응답과 공포일별 연혁 목록을 추가로 확인합니다. 같은 날 폐지된 경우 폐지 원문도 확인합니다.
+근거가 부족하거나 응답이 서로 다르면 자동 보류하지 않습니다.
+
+검증된 건은 `unresolved_history.json`에 ID, 일련번호, 사유, 응답 SHA-256과 확인 시각을 기록합니다.
+정상 XML을 수정하거나 오류 페이지를 상세 XML, 수집 완료 또는 영구 부재로 저장하지 않습니다.
+다음 전체 연혁 조회에서 다시 시도하고, `--max-new-details` 한도 안에서 오래된 재조회 건과 신규 자료를 함께 처리합니다.
+복구 시 ID, 일련번호, 공포일, 조문을 검증한 뒤 응답 원본을 그대로 저장하고 재조회 목록에서 해제합니다. 과거 판본의 발행은 별도 재빌드로 처리합니다.
 
 `python -m ordinances.update --commit`은 현재 HEAD 이력으로 수집 중복을 판단합니다.
 보관 브랜치에만 있는 판본은 수집 대상에서 제외하지 않습니다.

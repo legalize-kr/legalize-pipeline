@@ -48,6 +48,13 @@ jobs:
           fetch-depth: 0
           path: LEGALIZE-KR-WORKSPACE-ROOT/admrule-kr
 
+      - name: Checkout published ordinances
+        uses: actions/checkout@v6
+        with:
+          repository: legalize-kr/ordinance-kr
+          fetch-depth: 0
+          path: LEGALIZE-KR-WORKSPACE-ROOT/ordinance-kr
+
       - name: Checkout pipeline
         uses: actions/checkout@v6
         with:
@@ -134,7 +141,8 @@ jobs:
           . "$WORKSPACE_ROOT/.venv/bin/activate"
           # Preserve legacy ID-key files, seed current serials under history/,
           # and resume at most 20k missing historical details per scheduled run.
-          python -m ordinances.fetch_cache --history --display 500 --max-new-details "$ORDINANCE_MAX_NEW_DETAILS"
+          python -m ordinances.fetch_cache --history --display 500 --max-new-details "$ORDINANCE_MAX_NEW_DETAILS" \
+            --published-repo "$GITHUB_WORKSPACE/LEGALIZE-KR-WORKSPACE-ROOT/ordinance-kr"
 
       - name: Cache size summary
         working-directory: ${{ env.PIPELINE_REPO }}
