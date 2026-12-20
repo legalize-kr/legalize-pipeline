@@ -179,10 +179,11 @@ LEGALIZE-KR-WORKSPACE-ROOT/
 > 사용합니다. CI에서는 `LEGALIZE_CACHE_DIR` secret으로 주입된 영속 캐시 경로를
 > `WORKSPACE_ROOT/.cache`에 심볼릭 링크합니다.
 
-## 캐시 다운로드
+## 기존 캐시 압축 파일
 
-사전 수집된 캐시 데이터는 [`legalize-kr/legalize-pipeline` 릴리즈 페이지](https://github.com/legalize-kr/legalize-pipeline/releases)에서
-`cache-YYYYMMDD.tar.zst.part*` 형태의 분할 압축 파일로 배포됩니다.
+캐시 압축 파일의 주간 배포를 중단했습니다.
+공유 캐시는 [Daily Cache Refresh](.github/workflows/daily-cache-refresh.yml)가 매일 갱신합니다.
+이전에 배포한 `cache-YYYYMMDD.tar.zst.part*` 분할 압축 파일은 [릴리스 페이지](https://github.com/legalize-kr/legalize-pipeline/releases)에서 내려받을 수 있습니다.
 
 ```bash
 # 메타 워크스페이스 루트에서 모든 part 파일을 받은 뒤

@@ -12,7 +12,6 @@ def test_cache_workflows_preserve_all_pending_runs():
         ".github/workflows/daily-admrule-update.yml",
         ".github/workflows/daily-ordinance-update.yml",
         ".github/workflows/daily-cache-refresh.yml",
-        ".github/workflows/weekly-cache-release.yml",
     )
     for path in paths:
         workflow = yaml.load(Path(path).read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
@@ -73,20 +72,6 @@ def test_limited_administrative_and_ordinance_probes_cannot_push():
         steps = workflow["jobs"]["update"]["steps"]
         push = next(step for step in steps if "git push" in step.get("run", ""))
         assert push["if"] == "${{ inputs.limit == '' }}"
-
-
-def test_weekly_cache_release_includes_nested_ordinance_history():
-    text = Path(".github/workflows/weekly-cache-release.yml").read_text(encoding="utf-8")
-
-    yaml.compose(text)
-    assert "-C .cache detail history precedent images admrule ordinance" in text
-    assert 'for cache_root in detail history precedent admrule ordinance; do' in text
-    assert 'mkdir -p .cache/images' in text
-    assert "set -o pipefail" in text
-    assert 'cat "${parts[@]}"' in text
-    assert "sed -n '1,50p' > listing.txt" in text
-    assert 'tar.zst.part000" "$GITHUB_WORKSPACE/staging/${TAG}.tar.zst.part001' not in text
-    assert "head -50 > listing.txt || true" not in text
 
 
 def test_daily_laws_update_has_time_for_existing_backfill_and_audits():
