@@ -23,14 +23,29 @@ The cache analyzer includes archived XML with the same precedence.
 Failed or partial fetches do not archive XML.
 Detail responses must contain the requested serial before they replace cached XML.
 
-Existing exceptions for malformed XML and HTML responses are in `data/known_detail_failures.yaml`.
-Each exception matches a recorded error and has an expiration date.
-The collector counts these failures as `known_failures` and retries them on each fetch.
-An HTTP 200 HTML error page whose SHA-256 matches an unexpired entry for that serial ends the current request immediately. A later transient 404 can otherwise hide the verified response. Unrecognized pages and HTTP errors still follow the normal retry policy.
-Unknown serials, changed errors, and expired exceptions still stop a full fetch.
-An exception cannot bypass the required detail for a listed current rule.
+The raw cache preserves the exact response bytes. The Python and Rust readers
+interpret a NUL-only CDATA field at `AdmRulService/별표/별표단위/별표제목` as an
+empty title. The collector checks the identity, listing metadata and article
+text before caching this response. Mixed text or NULs elsewhere fail parsing.
+The `recovered` counter is a subset of `fetched`.
 
-The collector handles an explicit no-match XML response independently of the exception list.
+Two identical HTTP 200 XHTML responses containing the service's XML parsing
+error on the first two attempts can identify an upstream failure. A full
+refresh with `--published-repo` can record this under `unresolved_history`
+only for an uncached, unpublished history row absent from the current list
+and previous selection. Another live detail from the same agency and issue
+date must match its listing. If verification fails, collection stops before
+snapshot replacement or pruning. Limited runs and daily windows cannot
+classify new failures. Other HTML, timeouts and HTTP errors follow normal
+retry and failure handling.
+
+The collector keeps unresolved history out of the detail cache and clears any stale
+completion markers for these rows after the snapshot succeeds. Each full
+refresh retries it, including the daily cache refresh and the weekend action.
+A successful response returns to the usual validation and import path.
+The review report still lists pending serials under `listed_without_xml`.
+
+The collector handles an explicit no-match XML response separately.
 It waits and requests the same serial again. A valid second response follows the normal validation and cache path.
 Two explicit no-matches never replace XML or mark a serial as processed.
 If either inventory still lists the revision, the collector reads both lists again and forces a live check of any disputed serial still present.
@@ -57,7 +72,7 @@ the listed repeal and dates, and both identifiers match their listings. The excl
 repeal serial and the predecessor in `listed_serial`. A live `Y` on the predecessor retains it.
 An unavailable repeal or a conflicting detail stops the update before the selection is replaced.
 The pipeline saves `.cache/admrule/current_snapshot.json` after all selected details are available.
-Its schema contains `schema_version: 1`, `observed_on` (KST date), `rules` (ID to serial), `excluded`, `supplemental`, and `conflicts`.
+Its schema contains `schema_version: 1`, `observed_on` (KST date), `rules` (ID to serial), `excluded`, `supplemental`, and `conflicts`, plus `unresolved_history` when pending.
 A missing search row does not prove repeal.
 The pipeline rechecks absent candidates whose latest cached detail says `Y`.
 It retains a candidate if the live detail still says `Y` and records this discrepancy in `supplemental`.
@@ -124,6 +139,7 @@ Each live detail request counts once per HTTP attempt, including retries and no-
 The job retries incremental publication against the verified inventory. If the comparison still fails, it builds a separate candidate immediately and reports the differences from that second comparison. A failed source check stops the job before candidate creation.
 The cache and publication jobs share a full checkout. Before cloning, the builder rejects shallow history and checks for missing objects. It refetches the exact published revision without a filter if a previous partial checkout omitted historical blobs. A second inventory must confirm completeness.
 The candidate reuses the published issue messages, dates and Git blobs, inserts new issues in publication order and projects the verified current tree in at most one final commit.
+A documentation commit with the `docs(admrules)` scope may update only `README.md`. The builder carries the published README into the final tree without counting it as an issuance. Mixed changes stop the rebuild.
 Only serials in the latest inventory or independently verified current selection can enter the published history for the first time. The review lists cached serials outside both sets and the published history in `unlisted_unpublished_serials`. These XML files remain available for offline archival builds. Previously published revisions remain in the candidate even if the source withdraws them.
 This preserves the original text of a serial even after a correction to its XML.
 Validation checks all events, selected IDs, paths, bodies and Git object integrity before upload.

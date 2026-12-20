@@ -11,7 +11,7 @@ from itertools import chain
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from core.atomic_io import atomic_write_text
+from core.atomic_io import atomic_write_bytes, atomic_write_text
 
 from . import cache
 from .api_client import SourceChanged
@@ -23,6 +23,7 @@ logger = logging.getLogger(__name__)
 
 def write_current_snapshot(entries: list[dict], history_entries: list[dict] | None = None, *,
                            repo: Path | None = None, workers: int = 1, verify_current: bool = False,
+                           unresolved_history: list[dict] | None = None,
                            read_full_history: Callable[[], list[dict]] | None = None) -> dict:
     """Publish a complete source selection only after all selected XML is available."""
     from .api_client import NoResultError, get_admrule_detail
@@ -230,6 +231,12 @@ def write_current_snapshot(entries: list[dict], history_entries: list[dict] | No
     snapshot = {"schema_version": 1, "observed_on": observed_on.isoformat(),
                 "rules": rules, "excluded": excluded, "supplemental": supplemental, "conflicts": conflicts,
                 "required_body_ids": sorted(required), "refreshed_details": refreshed}
+    if unresolved_history is None:
+        # A daily window cannot resolve older missing history.
+        unresolved_history = [item for item in (previous or {}).get("unresolved_history", [])
+                              if cache.get_detail(item["serial"]) is None]
+    if unresolved_history:
+        snapshot["unresolved_history"] = unresolved_history
     cache.CACHE_DIR.mkdir(parents=True, exist_ok=True)
     atomic_write_text(cache.CACHE_DIR / SNAPSHOT_NAME, json.dumps(snapshot, ensure_ascii=False, indent=2) + "\n")
     return snapshot
@@ -418,7 +425,7 @@ def require_current_snapshot(repo: Path, snapshot: dict) -> None:
                               f"{len(removals)} removals; sample={sample}", writes=writes, removals=removals)
 
 
-def reconcile_current_snapshot(repo: Path, *, commit: bool = False) -> dict[str, int]:
+def reconcile_current_snapshot(repo: Path, *, commit: bool = False, readme: bytes | None = None) -> dict[str, int]:
     """Materialize the verified current tree during a full rebuild."""
     from core.config import BOT_AUTHOR
     from core.git_engine import historical_commit_env
@@ -436,8 +443,12 @@ def reconcile_current_snapshot(repo: Path, *, commit: bool = False) -> dict[str,
         atomic_write_text(target, markdown)
     stats["snapshot_written"] = len(writes)
     stats["snapshot_deleted"] = len(removals)
-    if commit and (removals or writes):
-        paths = sorted(set(removals) | writes.keys())
+    paths = sorted(set(removals) | writes.keys())
+    doc = repo / "README.md"
+    if readme is not None and (not doc.exists() or doc.read_bytes() != readme):
+        atomic_write_bytes(doc, readme)
+        paths.append("README.md")
+    if commit and paths:
         pathspec = b"".join(os.fsencode(path) + b"\0" for path in paths)
         git = ["git", "--literal-pathspecs", "-C", str(repo)]
         options = ["--pathspec-from-file=-", "--pathspec-file-nul"]

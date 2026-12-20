@@ -61,5 +61,16 @@ def mark_detail_processed(serial_no: str) -> None:
         _write(data)
 
 
+def mark_details_unresolved(serials: set[str]) -> None:
+    """Clear stale success markers only for verified, uncached source failures."""
+    with _LOCK:
+        data = load()
+        processed = data.get("processed_serials", [])
+        remaining = [s for s in processed if s not in serials]
+        if len(remaining) != len(processed):
+            data["processed_serials"] = remaining
+            _write(data)
+
+
 def get_processed_serials() -> set[str]:
     return set(load().get("processed_serials", []))

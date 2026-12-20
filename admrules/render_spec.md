@@ -27,6 +27,10 @@ and the Rust `admrule-kr-compiler`.
   `소관부처명_원문` follows `기관경로` in both implementations.
   XML text preserves spaces across text, CDATA, and character references.
   XML 1.0 line endings normalize to LF before rendering.
+  The raw bytes stay unchanged. Readers accept one source defect in UTF-8 when
+  a complete `<별표제목><![CDATA[...]]></별표제목>` under
+  `AdmRulService/별표/별표단위` containing one or more literal NULs and
+  nothing else is present. Render that title as empty. Reject other NULs.
   Numeric headings and item markers recognize Unicode decimal digits.
   This selection overrides cached `현행여부` when choosing the final tree.
   The raw XML and its rendered metadata remain unchanged.

@@ -8,10 +8,8 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
-import responses as responses_lib
 import yaml
 
-import admrules.detail_failure_allowlist as detail_failure_allowlist
 from admrules import fetch_cache
 from core import quota_budget
 from core.counter import Counter
@@ -111,49 +109,6 @@ def test_relisted_revision_cannot_pass_the_retry_with_cached_current_xml(verifie
     assert verified_no_result.call_count == 4
     assert fetch_cache.cache.get_detail(serial) == cached
     assert not (fetch_cache.cache.CACHE_DIR / "current_snapshot.json").exists()
-
-
-@pytest.mark.parametrize("case", ["verified", "changed", "expired", "other_serial", "http_error"])
-@responses_lib.activate
-def test_detail_retries_respect_only_verified_html(tmp_path, monkeypatch, case):
-    from admrules import api_client
-
-    page = b"<html>unavailable document</html>"
-    digest = hashlib.sha256(page).hexdigest()
-    entry = {"reason": "upstream_html_error_page", "expected_error": [f"sha256={digest}"],
-             "expires_on": "2000-01-01" if case == "expired" else "2099-01-01"}
-    monkeypatch.setattr(detail_failure_allowlist, "load_allowlist", lambda: {"1": entry})
-    monkeypatch.setattr(fetch_cache.cache, "CACHE_DIR", tmp_path / "cache")
-    monkeypatch.setattr(fetch_cache.checkpoint, "CHECKPOINT_FILE", tmp_path / "checkpoint.json")
-    attempts = []
-    monkeypatch.setattr(api_client, "record_requests", lambda count, **kw: attempts.append(count))
-    monkeypatch.setattr(api_client, "MAX_RETRIES", 1)
-    monkeypatch.setattr(api_client, "LAW_API_KEY", "test")
-    monkeypatch.setattr(api_client, "BACKOFF_BASE_SECONDS", 0)
-    monkeypatch.setattr(api_client._throttle, "wait", lambda: None)
-    url = f"{api_client.LAW_API_BASE}/lawService.do"
-    serial = "2" if case == "other_serial" else "1"
-    responses_lib.add(responses_lib.GET, url, status=404 if case == "http_error" else 200,
-                      body=b"<html>maintenance</html>" if case == "changed" else page)
-    # A transient 404 on a later attempt used to mask the recognized page.
-    responses_lib.add(responses_lib.GET, url, status=404)
-    counter = Counter()
-    fetch_cache._fetch_detail_task(serial, counter)
-    assert fetch_cache.cache.get_detail(serial) is None
-    assert fetch_cache.checkpoint.get_processed_serials() == set()
-    if case == "verified":
-        assert len(responses_lib.calls) == 1
-        assert counter.snapshot_all()["known_failures"] == 1 and counter.snapshot()[2] == 0
-    else:
-        assert len(responses_lib.calls) == 2
-        assert counter.snapshot()[2] == 1
-    assert sum(attempts) == len(responses_lib.calls)
-    responses_lib.reset()
-    recovered = f"<AdmRulService><ID>{serial}</ID></AdmRulService>".encode()
-    responses_lib.add(responses_lib.GET, url, body=recovered)
-    fetch_cache._fetch_detail_task(serial, counter)
-    assert fetch_cache.cache.get_detail(serial) == recovered
-    assert fetch_cache.checkpoint.get_processed_serials() == {serial}
 
 
 def test_parallel_detail_budget_counts_confirmations_and_failures_once(tmp_path, monkeypatch):
@@ -274,7 +229,7 @@ def test_fetch_details_deduplicates_and_limits(monkeypatch):
     fetched = []
 
     monkeypatch.setattr(fetch_cache.cache, "get_detail", lambda serial: None)
-    monkeypatch.setattr(fetch_cache, "get_admrule_detail", lambda serial: fetched.append(serial))
+    monkeypatch.setattr(fetch_cache, "get_admrule_detail", lambda serial, **kwargs: fetched.append(serial) or b"<xml/>")
     monkeypatch.setattr(fetch_cache.checkpoint, "mark_detail_processed", lambda serial: None)
     monkeypatch.setattr(fetch_cache, "record_requests", lambda count, corpus: None)
 
@@ -289,34 +244,6 @@ def test_fetch_details_deduplicates_and_limits(monkeypatch):
     )
     assert fetched == ["1"]
     assert counter.snapshot() == (0, 1, 0)
-
-
-def test_fetch_detail_task_skips_allowlisted_upstream_failure(tmp_path, monkeypatch):
-    allowlist_path = tmp_path / "known_detail_failures.yaml"
-    allowlist_path.write_text(
-        "\n".join([
-            "entries:",
-            '  - serial: "2100000000001"',
-            '    reason: "upstream_http_500"',
-            '    expected_error: "500 Server Error"',
-            '    expires_on: "2099-01-01"',
-        ]),
-        encoding="utf-8",
-    )
-    monkeypatch.setattr(detail_failure_allowlist, "_DEFAULT_PATH", allowlist_path)
-    detail_failure_allowlist.load_allowlist.cache_clear()
-    monkeypatch.setattr(fetch_cache.cache, "get_detail", lambda serial: None)
-    monkeypatch.setattr(
-        fetch_cache,
-        "get_admrule_detail",
-        lambda serial: (_ for _ in ()).throw(RuntimeError("500 Server Error")),
-    )
-
-    counter = Counter()
-    fetch_cache._fetch_detail_task("2100000000001", counter)
-
-    assert counter.snapshot() == (0, 0, 0)
-    assert counter.snapshot_all()["known_failures"] == 1
 
 
 def test_main_prunes_stale_cache_on_full_history_run(monkeypatch, tmp_path):

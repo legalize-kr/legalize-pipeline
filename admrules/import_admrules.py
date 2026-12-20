@@ -21,6 +21,7 @@ from .converter import (
     reset_path_registry,
     xml_to_markdown,
 )
+from .detail_xml import parse_detail
 from .git_engine import commit_admrule, commit_admrule_deletion
 from .snapshot import RebuildRequired
 
@@ -32,7 +33,7 @@ def _text(root: ElementTree.Element, tag: str) -> str:
 
 
 def metadata_from_raw(raw_xml: bytes | str) -> dict:
-    root = ElementTree.fromstring(raw_xml)
+    root = parse_detail(raw_xml)
     return {
         "행정규칙ID": _text(root, "행정규칙ID"),
         "행정규칙일련번호": _text(root, "행정규칙일련번호") or _text(root, "ID"),

@@ -6,14 +6,14 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from functools import wraps
 from pathlib import Path
 from time import sleep
-from xml.etree import ElementTree
 
 from core.counter import Counter
 from core.quota_budget import ensure_headroom, record_requests
 
-from . import cache, checkpoint, detail_failure_allowlist
-from .api_client import NoResultError, SourceChanged, get_admrule_detail, search_admrules
+from . import cache, checkpoint
+from .api_client import NoResultError, SourceChanged, UpstreamXMLFailure, _live_detail, get_admrule_detail, search_admrules
 from .config import ADMRULE_TYPES, CONCURRENT_WORKERS, VALID_ADMRULE_TYPES
+from .detail_xml import parse_detail
 from .git_engine import committed_serials
 
 logger = logging.getLogger(__name__)
@@ -126,66 +126,96 @@ def fetch_all_current(
 
 
 def _fetch_detail_task(serial_no: str, counter: Counter, refresh_current: bool = False, *,
-                       force_refresh: bool = False) -> str | None:
+                       force_refresh: bool = False, listing: dict | None = None) -> str | None:
     cached = cache.get_detail(serial_no)
     refresh = force_refresh and cached is not None
     if cached is not None and not refresh:
         if refresh_current:
-            root = ElementTree.fromstring(cached)
+            root = parse_detail(cached)
             refresh = root.findtext(".//현행여부", "").strip().upper() == "N"
         if not refresh:
             counter.inc("cached")
             return
     try:
-        if refresh:
-            get_admrule_detail(serial_no, refresh=True)
-        else:
-            get_admrule_detail(serial_no)
+        raw = get_admrule_detail(serial_no, refresh=refresh, listing=listing)
         checkpoint.mark_detail_processed(serial_no)
         counter.inc("fetched")
+        if b"\0" in raw:
+            counter.inc("recovered")
     except NoResultError:
         counter.inc("errors")
         return serial_no
-    except Exception as e:
-        entry = detail_failure_allowlist.accepted_entry(serial_no, e)
-        if entry is not None and not refresh:
-            logger.warning(
-                "Known upstream admrule detail failure ID=%s: %s [%s]",
-                serial_no,
-                e,
-                entry["reason"],
-            )
-            counter.inc("known_failures")
-            return
+    except UpstreamXMLFailure:
+        if cached is None:
+            raise
+        logger.exception("Failed recheck of cached admrule %s", serial_no)
+        counter.inc("errors")
+    except Exception:
         logger.exception("Failed admrule detail ID=%s", serial_no)
         counter.inc("errors")
 
 
 def fetch_details(entries: list[dict], workers: int = CONCURRENT_WORKERS, limit: int | None = None, *,
                   refresh_current: bool = False, unpublished: set[str] | None = None,
-                  recheck: set[str] | None = None) -> Counter:
-    serials = []
-    seen = set()
+                  recheck: set[str] | None = None, source_errors: set[str] | None = None) -> Counter:
+    rows = {}
     for entry in entries:
         serial = str(entry.get("행정규칙일련번호", ""))
-        if serial and serial not in seen:
-            seen.add(serial)
-            serials.append(serial)
-    if limit is not None:
-        serials = serials[:limit]
-
+        if serial:
+            rows.setdefault(serial, entry)
+    serials = list(rows)[:limit]
     current_serials = {entry.get("행정규칙일련번호") for entry in entries if entry.get("현행연혁구분") == "현행"}
     # Future and backfilled issues may have corrected attachments before their
     # first publication. They are outside the current snapshot's live checks.
     forced = ((unpublished or set()) - current_serials) | (recheck or set())
     counter = Counter()
+    missing = set()
     with ThreadPoolExecutor(max_workers=workers) as pool:
         futures = [pool.submit(_fetch_detail_task, serial, counter, refresh_current and serial in current_serials,
-                               force_refresh=serial in forced) for serial in serials]
-        missing = {serial for future in as_completed(futures) if (serial := future.result())}
+                               force_refresh=serial in forced, listing=rows[serial]) for serial in serials]
+        for future in as_completed(futures):
+            try:
+                if serial := future.result():
+                    missing.add(serial)
+            except UpstreamXMLFailure as exc:
+                if source_errors is None:
+                    logger.error("%s", exc)
+                    counter.inc("errors")
+                else:
+                    source_errors.add(exc.serial)
     if missing and len(missing) == counter.snapshot_all()["errors"]:
         raise NoResultError(f"Missing live details for {len(missing)} listed revisions: {sorted(missing)[:10]}", missing)
     return counter
+
+
+def _verify_source_errors(errors: set[str], history: list[dict], current: list[dict],
+                          unpublished: set[str]) -> list[dict]:
+    """Verify uncached history against both inventories and independent live controls."""
+    from .snapshot import load_current_snapshot
+
+    previous = load_current_snapshot() or {}
+    protected = set(previous.get("rules", {}).values()) | {row["행정규칙일련번호"] for row in current}
+    rows = {row["행정규칙일련번호"]: row for row in history if row["행정규칙일련번호"] in errors}
+    verified = []
+    healthy = set()
+    for serial in sorted(errors):
+        row = rows.get(serial, {})
+        group = (row.get("소관부처명"), row.get("발령일자"))
+        if (serial in protected or serial not in unpublished or row.get("현행연혁구분") != "연혁"
+                or not row.get("행정규칙ID") or not all(group) or cache.get_detail(serial) is not None):
+            raise RuntimeError(f"Cannot defer upstream XML failure for admrule {serial}")
+        if group not in healthy:
+            control = next((r for r in history if (r.get("소관부처명"), r.get("발령일자")) == group
+                            and r["행정규칙일련번호"] not in errors and r.get("행정규칙ID")), None)
+            if not control:
+                raise RuntimeError(f"No independent control for admrule {serial}")
+            root = parse_detail(_live_detail(control["행정규칙일련번호"]))
+            if root.findtext(".//행정규칙ID") != control["행정규칙ID"]:
+                raise SourceChanged(f"Control identity mismatch for admrule {serial}")
+            healthy.add(group)
+        verified.append({"id": row["행정규칙ID"], "serial": serial, "reason": "upstream_xml_parse_error"})
+        logger.warning("Unresolved historical admrule %s: upstream XML parse error. Will retry on next full fetch.", serial)
+    return verified
 
 
 def recover_published_details(unlisted: set[str]) -> None:
@@ -237,19 +267,14 @@ def refresh(*, published_repo: Path | None = None, workers: int = CONCURRENT_WOR
         missing = listed - set(cache.list_cached_serials())
         required = missing | unpublished | (listed & (_recheck or set()))
         ensure_headroom(expected_requests=len(required) + len(current), corpus="admrules")
+    source_errors = set()
     counter = fetch_details(entries + current, workers=workers, limit=limit, refresh_current=full_run,
-                            unpublished=unpublished, recheck=_recheck)
+                            unpublished=unpublished, recheck=_recheck,
+                            source_errors=source_errors if published is not None else None)
     cached, fetched, errors = counter.snapshot()
-    known = counter.snapshot_all().get("known_failures", 0)
-    logger.info(
-        "admrule fetch done: cached=%s fetched=%s known_failures=%s errors=%s",
-        cached,
-        fetched,
-        known,
-        errors,
-    )
-    if known:
-        logger.warning("Known admrule detail failures skipped: known_failures=%s", known)
+    unresolved = _verify_source_errors(source_errors, entries, current, unpublished) if source_errors and not errors else []
+    logger.info("admrule fetch done: cached=%s fetched=%s recovered=%s unresolved_history=%s errors=%s",
+                cached, fetched, counter.snapshot_all().get("recovered", 0), len(unresolved), errors)
     _exit_if_errors(errors)
     if full_run:
         from .snapshot import write_current_snapshot
@@ -257,7 +282,9 @@ def refresh(*, published_repo: Path | None = None, workers: int = CONCURRENT_WOR
         if published is not None:
             recover_published_details(published - listed)
         selection = write_current_snapshot(current, history_entries=entries, repo=published_repo, workers=workers,
-                                           verify_current=verify_current)
+                                           verify_current=verify_current, unresolved_history=unresolved)
+        if unresolved:
+            checkpoint.mark_details_unresolved(source_errors)
         active = listed | set(selection["rules"].values())
         if withdrawn := (_recheck or set()) - active:
             logger.warning("Missing details now absent from both admrule lists: %s. Preserving history.", sorted(withdrawn))

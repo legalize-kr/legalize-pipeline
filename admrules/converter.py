@@ -11,6 +11,7 @@ import yaml
 from core.markdown import escape_accidental_markdown_links
 
 from .config import VALID_ADMRULE_TYPES
+from .detail_xml import parse_detail
 
 _MAX_STEM_BYTES = 180
 _ATTACHMENT_NOTICE_RE = re.compile(
@@ -486,7 +487,7 @@ def _source_attachment_nodes(root: ElementTree.Element) -> list[dict]:
 
 
 def has_current_content(raw: bytes) -> bool:
-    root = ElementTree.fromstring(raw)
+    root = parse_detail(raw)
     return bool(_plain_text(root) or _source_attachment_nodes(root))
 
 
@@ -618,7 +619,7 @@ def _render_structured_body(title: str, body: str) -> str:
 
 
 def xml_to_markdown(raw_xml: bytes | str, attachment_metadata: list[dict] | None = None) -> str:
-    root = ElementTree.fromstring(raw_xml)
+    root = parse_detail(raw_xml)
     metadata = _metadata_from_xml(root)
     attachments = attachment_metadata if attachment_metadata is not None else _attachment_nodes(root)
     body = _plain_text(root)

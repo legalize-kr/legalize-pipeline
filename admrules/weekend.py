@@ -52,12 +52,17 @@ def read_history(repo: Path) -> tuple[str, list[Revision]]:
         if not projection and message.strip() == PROJECTION:
             projection = True
             continue
+        fields = raw.strip("\0\n").split("\0") if raw.strip("\0\n") else []
+        # Documentation is part of the final tree, never an issuance.
+        if (message.startswith("docs(admrules): ") and len(fields) == 2 and fields[1] == "README.md"
+                and fields[0].split()[1] == "100644" and fields[0].split()[-1] in ("A", "M")
+                and "행정규칙일련번호:" not in message):
+            continue
         match = re.search(r"^행정규칙일련번호: ([0-9]+)\n행정규칙ID: (.+)\n?\Z", message, re.M)
         if not match or match[1] in seen:
             raise RuntimeError(f"Unexpected or duplicated administrative rule revision at {sha}")
         serial, identity = match.groups()
         seen.add(serial)
-        fields = raw.strip("\0\n").split("\0") if raw.strip("\0\n") else []
         path = blob = ""
         deletions = 0
         for header, name in zip(fields[::2], fields[1::2], strict=True):
@@ -156,7 +161,9 @@ def build_candidate(published: Path, candidate: Path, listed: set[str]) -> dict:
     if not set(selection["rules"].values()).issubset({event.serial for event in events}):
         raise RuntimeError("Current selection contains an unrecorded revision")
     _replay(candidate, root, events)
-    stats = snapshot.reconcile_current_snapshot(candidate, commit=True)
+    readme = published / "README.md"
+    stats = snapshot.reconcile_current_snapshot(candidate, commit=True,
+                                                readme=readme.read_bytes() if readme.is_file() else None)
     if read_history(candidate) != (root, events):
         raise RuntimeError("Candidate lost or changed a publication event")
     snapshot.require_current_snapshot(candidate, selection)

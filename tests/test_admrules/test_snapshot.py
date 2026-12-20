@@ -856,8 +856,11 @@ def test_weekend_preserves_issued_blobs_backfills_and_projects_once(tmp_path, mo
     cache.put_detail("3", detail("3", issue="20250101", status="N"))
     assert import_from_cache(published, commit=True)["committed"] == 2
     snapshot.reconcile_current_snapshot(published, commit=True)
-    base = git(published, "rev-parse", "HEAD")
     historical = git(published, "rev-parse", "HEAD~2^{tree}")
+    (published / "README.md").write_text("Current documentation\n")
+    git(published, "add", "README.md")
+    git(published, "commit", "-m", "docs(admrules): update README")
+    base = git(published, "rev-parse", "HEAD")
     cache.put_detail("2", detail("2", name="정정된 규정"))
     cache.put_detail("1", detail("1", issue="20230101"))
     cache.put_detail("4", detail("4", issue="20260101", code="200404"))
@@ -865,6 +868,7 @@ def test_weekend_preserves_issued_blobs_backfills_and_projects_once(tmp_path, mo
     candidate = tmp_path / "candidate"
     listed = {"1", "4", "5"}
     report = build_candidate(published, candidate, listed)
+    assert (candidate / "README.md").read_bytes() == (published / "README.md").read_bytes()
     assert report["unlisted_unpublished_serials"] == []
     assert git(published, "rev-parse", "HEAD") == base == report["base"]
     assert git(candidate, "rev-parse", "HEAD~4^{tree}") == historical
@@ -875,6 +879,19 @@ def test_weekend_preserves_issued_blobs_backfills_and_projects_once(tmp_path, mo
     again = build_candidate(candidate, tmp_path / "rerun", listed)
     assert again["candidate"] == report["candidate"]
     assert not again["new_serials"]
+
+
+def test_weekend_rejects_mixed_docs_edit(tmp_path):
+    from admrules.weekend import git, read_history
+
+    init_repo(tmp_path)
+    git(tmp_path, "commit", "--allow-empty", "-m", "initial commit")
+    (tmp_path / "README.md").write_text("docs")
+    (tmp_path / "본문.md").write_text("edited")
+    git(tmp_path, "add", "README.md", "본문.md")
+    git(tmp_path, "commit", "-m", "docs(admrules): update README")
+    with pytest.raises(RuntimeError, match="Unexpected"):
+        read_history(tmp_path)
 
 
 def test_weekend_rejects_unclassified_history(tmp_path):

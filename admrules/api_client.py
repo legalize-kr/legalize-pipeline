@@ -1,6 +1,7 @@
 """Thin wrapper around law.go.kr OpenAPI for administrative rules."""
 
 import logging
+import re
 from threading import Lock
 from time import sleep
 from xml.etree import ElementTree
@@ -11,7 +12,7 @@ from core.http import make_request
 from core.quota_budget import record_requests
 from core.throttle import Throttle
 
-from . import cache, detail_failure_allowlist
+from . import cache
 from .config import (
     BACKOFF_BASE_SECONDS,
     LAW_API_BASE,
@@ -19,6 +20,7 @@ from .config import (
     MAX_RETRIES,
     REQUEST_DELAY_SECONDS,
 )
+from .detail_xml import parse_detail
 
 logger = logging.getLogger(__name__)
 
@@ -45,12 +47,47 @@ class NoResultError(SourceChanged):
         self.serials = serials or set()
 
 
-def _request(url: str, params: dict) -> requests.Response:
-    def known_detail_page(error: requests.RequestException) -> bool:
-        # Preserve a verified error page before a later transport error masks it.
-        return (error.response is not None and error.response.status_code == 200
-                and detail_failure_allowlist.is_accepted(params.get("ID"), error))
+class UpstreamXMLFailure(RuntimeError):
+    """The detail service returned the same XML parsing error page twice."""
 
+    def __init__(self, serial: str):
+        super().__init__(f"Repeated upstream XML parsing failure for admrule {serial}")
+        self.serial = serial
+
+
+def _xml_error_page(content: bytes) -> bool:
+    try:
+        root = ElementTree.fromstring(content)
+    except ElementTree.ParseError:
+        return False
+    ns = "{http://www.w3.org/1999/xhtml}"
+    body = root.find(ns + "body")
+    script = root.findtext(f"{ns}head/{ns}script") or ""
+    return (root.tag == ns + "html" and root.findtext(f"{ns}head/{ns}title") == "Error"
+            and body is not None and not len(body) and not (body.text or "").strip()
+            and re.fullmatch(r'\s*alert\("XML 파싱중 오류 발생"\);\s*history\.back\(\);\s*', script) is not None)
+
+
+def _request(url: str, params: dict) -> requests.Response:
+    attempts = 0
+    first_page = None
+
+    def record_attempt() -> None:
+        nonlocal attempts
+        attempts += 1
+        _record_detail_attempt()
+
+    def check_detail_error(error: requests.RequestException) -> bool:
+        nonlocal first_page
+        response = error.response
+        if response is not None and response.status_code == 200:
+            if attempts == 1 and _xml_error_page(response.content):
+                first_page = response.content
+            elif attempts == 2 and first_page and response.content == first_page:
+                raise UpstreamXMLFailure(params["ID"]) from error
+        return False
+
+    detail = url.endswith("/lawService.do")
     return make_request(
         url,
         params,
@@ -58,8 +95,8 @@ def _request(url: str, params: dict) -> requests.Response:
         api_key=LAW_API_KEY,
         max_retries=MAX_RETRIES,
         backoff_base=BACKOFF_BASE_SECONDS,
-        non_retry_error=known_detail_page,
-        on_attempt=_record_detail_attempt if url.endswith("/lawService.do") else None,
+        non_retry_error=check_detail_error if detail else None,
+        on_attempt=record_attempt if detail else None,
     )
 
 
@@ -144,7 +181,7 @@ def search_admrules(
     }
 
 
-def get_admrule_detail(serial_no: str | int, *, refresh: bool = False) -> bytes:
+def get_admrule_detail(serial_no: str | int, *, refresh: bool = False, listing: dict | None = None) -> bytes:
     """Fetch raw administrative rule detail XML by 행정규칙일련번호."""
     serial_no = str(serial_no)
     cached = cache.get_detail(serial_no)
@@ -158,8 +195,18 @@ def get_admrule_detail(serial_no: str | int, *, refresh: bool = False) -> bytes:
         # Even an explicit no-match can be transient during a source update.
         logger.warning("Rechecking empty admrule detail for ID=%s", serial_no)
         sleep(BACKOFF_BASE_SECONDS)
-        raw = _live_detail(serial_no)
+        try:
+            raw = _live_detail(serial_no)
+        except UpstreamXMLFailure as exc:
+            raise SourceChanged(f"Inconsistent detail errors for ID={serial_no}") from exc
         logger.info("Recovered admrule detail on retry for ID=%s", serial_no)
+    if b"\0" in raw:
+        root = parse_detail(raw)
+        fields = ("행정규칙ID", "행정규칙명", "발령일자", "발령번호", "시행일자", "제개정구분코드")
+        if (not root.findtext(".//행정규칙ID") or not any((node.text or "").strip() for node in root.iter("조문내용"))
+                or listing is not None and any(listing.get(key) != root.findtext(".//" + key) for key in fields)):
+            raise SourceChanged(f"Invalid detail with NUL annex titles for ID={serial_no}")
+        logger.info("Verified admrule %s with NUL-only annex titles; preserving original XML", serial_no)
     cache.put_detail(serial_no, raw)
     return raw
 
@@ -171,7 +218,7 @@ def _live_detail(serial_no: str) -> bytes:
         "type": "XML",
     })
     raw = resp.content
-    root = ElementTree.fromstring(raw)
+    root = parse_detail(raw)
     _require_no_api_error(root, f"admrul detail ID={serial_no}")
     if getattr(resp, "status_code", 200) != 200:
         raise RuntimeError(f"Unexpected HTTP status for admrule detail ID={serial_no}: {resp.status_code}")
