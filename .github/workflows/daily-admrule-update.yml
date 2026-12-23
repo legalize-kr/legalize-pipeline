@@ -98,6 +98,7 @@ jobs:
           fi
 
       - name: Upload verified rebuild candidate for review
+        id: review_artifact
         if: ${{ steps.update.outputs.review != '' }}
         uses: actions/upload-artifact@v7
         with:
@@ -109,15 +110,22 @@ jobs:
       - name: Push changes
         if: ${{ inputs.limit == '' }}
         working-directory: ${{ env.ADMRULE_KR_REPO }}
+        env:
+          REVIEW: ${{ steps.update.outputs.review }}
+          REVIEW_ARTIFACT_URL: ${{ steps.review_artifact.outputs.artifact-url }}
         run: |
-          if [ -n "${{ steps.update.outputs.review }}" ]; then
+          if [ -n "$REVIEW" ]; then
             test "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)"
             echo "Publication withheld for review"
+            printf '\n[Download the verified rebuild candidate](%s)\n' "$REVIEW_ARTIFACT_URL" >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
           if [ -n "$(git log origin/main..HEAD --oneline)" ]; then
             for attempt in 1 2 3; do
-              git push && exit 0
+              if git push; then
+                printf '### Administrative rule publication\n\nPublished commit `%s`.\n' "$(git rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
+                exit 0
+              fi
               if [ "$attempt" = 3 ]; then
                 exit 1
               fi
@@ -125,4 +133,5 @@ jobs:
             done
           else
             echo "No new commits to push"
+            printf '### Administrative rule publication\n\nNo new commits to publish.\n' >> "$GITHUB_STEP_SUMMARY"
           fi

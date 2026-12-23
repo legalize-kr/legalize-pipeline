@@ -8,6 +8,7 @@ from pathlib import Path
 from time import sleep
 
 from core.counter import Counter
+from core.github_actions import report_unresolved_history
 from core.quota_budget import ensure_headroom, record_requests
 
 from . import cache, checkpoint
@@ -289,6 +290,7 @@ def refresh(*, published_repo: Path | None = None, workers: int = CONCURRENT_WOR
         if withdrawn := (_recheck or set()) - active:
             logger.warning("Missing details now absent from both admrule lists: %s. Preserving history.", sorted(withdrawn))
         prune_stale_cache(active)
+    report_unresolved_history("Administrative rules", len(unresolved))
     return listed
 
 

@@ -10,6 +10,7 @@ from pathlib import Path
 import requests
 
 from core.counter import Counter
+from core.github_actions import report_unresolved_history
 from core.quota_budget import ensure_headroom, record_requests
 
 from . import (
@@ -472,6 +473,7 @@ def main() -> None:
         errors,
     )
     _exit_if_errors(errors)
+    report_unresolved_history("Ordinances", len(unresolved))
 
 
 if __name__ == "__main__":
