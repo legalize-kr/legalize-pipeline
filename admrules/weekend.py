@@ -6,7 +6,7 @@ import re
 import subprocess
 from datetime import datetime
 from pathlib import Path
-from tempfile import TemporaryFile
+from tempfile import TemporaryDirectory, TemporaryFile
 from typing import NamedTuple
 from zoneinfo import ZoneInfo
 
@@ -128,6 +128,20 @@ def _replay(repo: Path, root: str, events: list[Revision]) -> None:
     git(repo, "switch", "rebuilt")
 
 
+def verified_new_serials(listed: set[str], selection: dict, published: set[str], cached: set[str]) -> set[str]:
+    """Only confirmed, unpublished historical source errors may lack XML."""
+    current = set(selection["rules"].values())
+    eligible = listed | current
+    pending = {row["serial"] for row in selection.get("unresolved_history", [])
+               if row.get("reason") == "upstream_xml_parse_error" and row.get("id")}
+    missing = eligible - cached
+    allowed_missing = pending - current - published
+    unexpected = missing - allowed_missing
+    if unexpected:
+        raise RuntimeError(f"Missing administrative rule XML for {len(unexpected)} revisions: {sorted(unexpected)[:10]}")
+    return eligible - published - missing
+
+
 def build_candidate(published: Path, candidate: Path, listed: set[str]) -> dict:
     """Only operate on a fresh private clone. Never update publication refs."""
     selection = snapshot.load_current_snapshot()
@@ -154,9 +168,9 @@ def build_candidate(published: Path, candidate: Path, listed: set[str]) -> dict:
     # Reuse every published event. Admit new events from the same inventory as
     # the incremental trial, independent of a runner's withdrawn XML archive.
     cached = set(cache.list_cached_serials())
-    unpublished = cached - {event.serial for event in existing}
+    recorded = {event.serial for event in existing}
     eligible = listed | set(selection["rules"].values())
-    new = _new_revisions(candidate, existing, unpublished & eligible)
+    new = _new_revisions(candidate, existing, verified_new_serials(listed, selection, recorded, cached))
     events = sorted(existing + new, key=lambda e: (e.timestamp, int(e.serial)))
     if not set(selection["rules"].values()).issubset({event.serial for event in events}):
         raise RuntimeError("Current selection contains an unrecorded revision")
@@ -182,13 +196,28 @@ def build_candidate(published: Path, candidate: Path, listed: set[str]) -> dict:
         reason = "path_changed" if identity in selection["rules"] else excluded.get(identity, "absent_from_current_selection")
         removed.append({"path": path, "id": identity, "serial": previous["행정규칙일련번호"], "reason": reason})
     return {"base": base, "candidate": git(candidate, "rev-parse", "HEAD"), "revisions": len(events),
+            "selection": selection,
             "listed_without_xml": sorted(listed - cached),
-            "unlisted_unpublished_serials": sorted(unpublished - eligible),
+            "unlisted_unpublished_serials": sorted(cached - recorded - eligible),
             "new_serials": [event.serial for event in new], "changes": diff.splitlines(), "removed": removed, **stats}
 
 
 def is_weekend() -> bool:
     return datetime.now(ZoneInfo("Asia/Seoul")).weekday() >= 5
+
+
+def verify_bundle(published: Path, bundle: Path, base: str, candidate: str) -> None:
+    """Restore using the publication's objects, without access to the builder's new objects."""
+    with TemporaryDirectory(prefix="admrule-verify-") as temporary:
+        check = Path(temporary) / "restore.git"
+        git(published, "clone", "--bare", "--shared", "--single-branch", "--no-tags", ".", str(check))
+        if git(check, "rev-parse", "HEAD") != base:
+            raise RuntimeError("Publication changed before bundle verification")
+        git(check, "bundle", "verify", str(bundle.resolve()))
+        git(check, "-c", "fetch.fsckObjects=true", "fetch", "--no-tags", str(bundle.resolve()), "refs/heads/rebuilt")
+        if git(check, "rev-parse", "FETCH_HEAD") != candidate:
+            raise RuntimeError("Bundle does not restore the verified candidate")
+        git(check, "fsck", "--connectivity-only", "--no-dangling", candidate)
 
 
 def stage_review(published: Path, directory: Path, reason: snapshot.RebuildRequired, listed: set[str]) -> None:
@@ -200,13 +229,14 @@ def stage_review(published: Path, directory: Path, reason: snapshot.RebuildRequi
     report = {"base": base, "reason": str(reason), "writes": reason.writes, "removals": reason.removals}
     candidate = directory / "candidate"
     report.update(build_candidate(published, candidate, listed))
-    bundle = str((artifacts / "candidate.bundle").resolve())
-    git(candidate, "bundle", "create", bundle, "refs/heads/rebuilt", f"^{base}")
-    git(candidate, "bundle", "verify", bundle)
+    bundle = (artifacts / "candidate.bundle").resolve()
+    git(candidate, "bundle", "create", str(bundle), "refs/heads/rebuilt", f"^{base}")
+    verify_bundle(published, bundle, base, report["candidate"])
     if report["base"] != base or git(published, "rev-parse", "HEAD") != base:
         raise RuntimeError("Publication changed while staging review")
+    if snapshot.load_current_snapshot() != report["selection"]:
+        raise RuntimeError("Current selection changed while staging review")
     report["status"] = "candidate"
-    report["selection"] = snapshot.load_current_snapshot()
     (artifacts / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
     print("::warning::Publication withheld (candidate). Inspect the administrative rule review artifact.")
     if os.getenv("GITHUB_OUTPUT"):
@@ -217,5 +247,10 @@ def stage_review(published: Path, directory: Path, reason: snapshot.RebuildRequi
             print(f"### Administrative rule publication withheld\n\nBase `{base}`\n", file=summary)
             print(f"Daily comparison recorded {len(reason.writes)} writes and {len(reason.removals)} removals. "
                   "See report.json for the reason and affected paths.\n", file=summary)
-            print(f"Candidate `{report['candidate']}` has {report['revisions']} revisions. "
-                  "Publication requires separate review and approval.", file=summary)
+            current = set(report["selection"]["rules"].values())
+            added = report["new_serials"]
+            print(f"Restored candidate `{report['candidate']}` with {report['revisions']} revisions.\n\n"
+                  f"- {len(added)} new revisions, {len(current.intersection(added))} selected as current\n"
+                  f"- {len(report['changes'])} changed paths, including {len(report['removed'])} removals\n"
+                  f"- {len(report['listed_without_xml'])} historical revisions awaiting XML\n\n"
+                  "No changes published. Replacement requires separate review and approval.", file=summary)

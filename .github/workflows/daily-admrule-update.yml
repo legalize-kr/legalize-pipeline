@@ -107,19 +107,21 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-      - name: Push changes
-        if: ${{ inputs.limit == '' }}
+      - name: Fail if publication was withheld
+        if: ${{ steps.update.outputs.review != '' }}
         working-directory: ${{ env.ADMRULE_KR_REPO }}
         env:
-          REVIEW: ${{ steps.update.outputs.review }}
           REVIEW_ARTIFACT_URL: ${{ steps.review_artifact.outputs.artifact-url }}
         run: |
-          if [ -n "$REVIEW" ]; then
-            test "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)"
-            echo "Publication withheld for review"
-            printf '\n[Download the verified rebuild candidate](%s)\n' "$REVIEW_ARTIFACT_URL" >> "$GITHUB_STEP_SUMMARY"
-            exit 0
-          fi
+          test "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)"
+          printf '\n[Download the verified rebuild candidate](%s)\n' "$REVIEW_ARTIFACT_URL" >> "$GITHUB_STEP_SUMMARY"
+          echo "::error title=Administrative rule publication withheld::No changes published. Review the rebuild candidate in the job summary."
+          exit 1
+
+      - name: Push changes
+        if: ${{ inputs.limit == '' && steps.update.outputs.review == '' }}
+        working-directory: ${{ env.ADMRULE_KR_REPO }}
+        run: |
           if [ -n "$(git log origin/main..HEAD --oneline)" ]; then
             for attempt in 1 2 3; do
               if git push; then

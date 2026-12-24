@@ -76,12 +76,15 @@ def test_daily_ordinance_update_still_updates_validates_and_pushes():
 
 
 def test_limited_administrative_and_ordinance_probes_cannot_push():
-    for dataset in ("admrule", "ordinance"):
+    for dataset, condition in (
+        ("admrule", "${{ inputs.limit == '' && steps.update.outputs.review == '' }}"),
+        ("ordinance", "${{ inputs.limit == '' }}"),
+    ):
         path = Path(f".github/workflows/daily-{dataset}-update.yml")
         workflow = yaml.load(path.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
         steps = workflow["jobs"]["update"]["steps"]
         push = next(step for step in steps if "git push" in step.get("run", ""))
-        assert push["if"] == "${{ inputs.limit == '' }}"
+        assert push["if"] == condition
 
 
 def test_daily_laws_update_has_time_for_existing_backfill_and_audits():

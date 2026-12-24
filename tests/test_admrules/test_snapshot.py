@@ -903,6 +903,32 @@ def test_weekend_rejects_unclassified_history(tmp_path):
         read_history(tmp_path)
 
 
+def test_rebuild_cannot_silently_drop_listed_history(tmp_path, monkeypatch):
+    from admrules import weekend
+
+    monkeypatch.setattr(cache, "CACHE_DIR", tmp_path / "cache")
+    repo = tmp_path / "published"
+    init_repo(repo)
+    weekend.git(repo, "commit", "--allow-empty", "-m", "initial commit")
+    cache.put_detail("2", detail("2"))
+    selection = snapshot.write_current_snapshot([source_row("2")])
+    import_from_cache(repo, commit=True)
+    base = weekend.git(repo, "rev-parse", "HEAD")
+    with pytest.raises(snapshot.RebuildRequired, match="incomplete revision import"):
+        update._publish_incremental(repo, ["1"], selection)
+    assert weekend.git(repo, "rev-parse", "HEAD") == base
+    with pytest.raises(RuntimeError, match="Missing.*1"):
+        weekend.build_candidate(repo, tmp_path / "bad", {"1", "2"})
+
+    pending = [{"id": "123", "serial": "1", "reason": "upstream_xml_parse_error"}]
+    selection = snapshot.write_current_snapshot([source_row("2")], unresolved_history=pending)
+    with pytest.raises(RuntimeError, match="Missing.*1"):
+        weekend.verified_new_serials({"1", "2"}, selection, {"1", "2"}, {"2"})
+    report = weekend.build_candidate(repo, tmp_path / "good", {"1", "2"})
+    assert report["listed_without_xml"] == ["1"]
+    assert report["revisions"] == 1
+
+
 def test_retry_cannot_forget_previous_identity_after_refresh(tmp_path, monkeypatch):
     from types import SimpleNamespace
     from admrules import api_client
@@ -956,8 +982,13 @@ def test_review_uses_verified_inventory_and_never_moves_main(tmp_path, monkeypat
     def refresh(**kwargs):
         calls.append(kwargs)
         cache.put_detail("1", detail("1", name="원천 재확인"))
-        snapshot.write_current_snapshot([source_row("1")])
-        return {"1"}
+        # Two valid new issues cannot be published around an unrelated correction.
+        for serial in ("2", "3"):
+            cache.put_detail(serial, detail(serial, name="별도 규정").replace(b">123<", b">456<"))
+        snapshot.write_current_snapshot([source_row("1"), source_row("3", 행정규칙ID="456")],
+                                        unresolved_history=[{"id": "789", "serial": "4",
+                                                             "reason": "upstream_xml_parse_error"}])
+        return {"1", "2", "3", "4"}
 
     monkeypatch.setattr(fetch_cache, "refresh", refresh)
     out = tmp_path / "out"
@@ -967,6 +998,8 @@ def test_review_uses_verified_inventory_and_never_moves_main(tmp_path, monkeypat
     update.main()
     report = json.loads((out / "review/report.json").read_text())
     assert report["status"] == "candidate"
+    assert report["new_serials"] == ["2", "3"]
+    assert report["listed_without_xml"] == ["4"]
     assert report["writes"] and report["removals"]
     assert "원천 재확인" in report["writes"][0]
     assert len(calls) == 1 and calls[0]["verify_current"] and calls[0]["published_repo"] == repo
@@ -974,7 +1007,10 @@ def test_review_uses_verified_inventory_and_never_moves_main(tmp_path, monkeypat
     assert (tmp_path / "outputs").read_text().strip() == f"review={report['status']}"
     assert weekend.git(repo, "rev-parse", "HEAD") == base
     assert not weekend.git(repo, "status", "--porcelain")
-    weekend.git(repo, "bundle", "verify", str(out / "review/candidate.bundle"))
+    bundle = out / "review/candidate.bundle"
+    with pytest.raises(RuntimeError, match="candidate"):
+        weekend.verify_bundle(repo, bundle, base, base)
+    assert "2 new revisions, 1 selected as current" in (tmp_path / "summary").read_text()
     assert validate_current_snapshot(out / "candidate", cache.CACHE_DIR / snapshot.SNAPSHOT_NAME) == []
 
 

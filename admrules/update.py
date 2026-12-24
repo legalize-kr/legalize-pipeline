@@ -10,7 +10,7 @@ from zoneinfo import ZoneInfo
 
 from core.github_actions import report_partial_fetch
 
-from . import fetch_cache, weekend
+from . import cache, fetch_cache, weekend
 from .config import ADMRULE_REPO, CONCURRENT_WORKERS
 from .fetch_cache import fetch_all_current, fetch_details, retry_source_change
 from .git_engine import committed_serials as _committed_serials
@@ -55,6 +55,8 @@ def _publish_incremental(repo: Path, serials: list[str], selection: dict) -> dic
         try:
             stats = import_from_cache(candidate, commit=True, serials=serials, skip_dedup=True)
             if not stats["errors"]:
+                if stats["committed"] != len(serials):
+                    raise RebuildRequired("Administrative rule rebuild required: incomplete revision import")
                 require_current_snapshot(candidate, selection)
                 if git("rev-parse", "HEAD").stdout != base.stdout:
                     raise RuntimeError("Administrative rule branch changed during update")
@@ -125,7 +127,8 @@ def _run_with_review(repo: Path, review_dir: Path, *, workers: int, days: int) -
     # Weekends also check for late filings outside the daily window.
     listed = fetch_cache.refresh(published_repo=repo, workers=workers, verify_current=True)
     selection = load_current_snapshot()
-    serials = sorted((listed | set(selection["rules"].values())) - _committed_serials(repo))
+    serials = sorted(weekend.verified_new_serials(listed, selection, _committed_serials(repo),
+                                                set(cache.list_cached_serials())))
     try:
         return _publish_incremental(repo, serials, selection)
     except RebuildRequired as exc:

@@ -137,6 +137,7 @@ It checks the request budget for uncached details and current rows after paginat
 The administrative rule and cache refresh workflows use the same daily ledger and 300,000-request budget. Both reserve 30% headroom. This is an operational limit, not a published service quota.
 Each live detail request counts once per HTTP attempt, including retries and no-match confirmations. Cache hits do not consume this budget.
 The job retries incremental publication against the verified inventory. If the comparison still fails, it builds a separate candidate immediately and reports the differences from that second comparison. A failed source check stops the job before candidate creation.
+Both paths reject unexplained gaps in the verified inventory. Only unpublished, non-current revisions recorded in `unresolved_history` for a confirmed upstream XML error can await a later fetch. Every other new serial must produce a revision.
 The cache and publication jobs share a full checkout. Before cloning, the builder rejects shallow history and checks for missing objects. It refetches the exact published revision without a filter if a previous partial checkout omitted historical blobs. A second inventory must confirm completeness.
 The candidate reuses the published issue messages, dates and Git blobs, inserts new issues in publication order and projects the verified current tree in at most one final commit.
 A documentation commit with the `docs(admrules)` scope may update only `README.md`. The builder carries the published README into the final tree without counting it as an issuance. Mixed changes stop the rebuild.
@@ -144,6 +145,8 @@ Only serials in the latest inventory or independently verified current selection
 This preserves the original text of a serial even after a correction to its XML.
 Validation checks all events, selected IDs, paths, bodies and Git object integrity before upload.
 The `admrule-candidate` artifact holds a report and a Git bundle based on the recorded publication SHA.
+Before upload, the pipeline restores the bundle in a separate bare clone of the published checkout and verifies the candidate SHA and object connectivity.
+After upload, the workflow links the artifact in the job summary and fails the job to signal that publication was withheld. The push step only runs for unrestricted updates without a review. An unchanged, matching publication still succeeds.
 Verify the bundle against that base and inspect `refs/heads/rebuilt` in a separate checkout. Review every removal and listed serial without XML.
 Replacing main requires separate approval and a preservation branch at the verified old HEAD. Candidate creation never pushes a branch.
 Partial workflow probes cannot push and do not apply the global selection.

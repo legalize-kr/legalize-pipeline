@@ -1,4 +1,10 @@
-"""Tests for admrules/update.py."""
+"""Tests for admrules/update.py and its daily publication step."""
+
+import os
+import subprocess
+from pathlib import Path
+
+import yaml
 
 from admrules import update
 
@@ -63,3 +69,27 @@ def test_run_imports_only_uncommitted_current_serials(tmp_path, monkeypatch):
     update.run(repo=tmp_path, commit=True, knd=["1"])
 
     assert imported == ["2"]
+
+
+def test_daily_withheld_publication_fails_after_upload(tmp_path):
+    from admrules.weekend import git
+
+    workflow = Path(__file__).parents[2] / ".github/workflows/daily-admrule-update.yml"
+    steps = yaml.safe_load(workflow.read_text())["jobs"]["update"]["steps"]
+    upload = next(step for step in steps if step.get("id") == "review_artifact")
+    withheld, push = steps[-2:]
+    assert steps.index(upload) < steps.index(withheld)
+    assert "steps.update.outputs.review != ''" in withheld["if"]
+    assert "steps.update.outputs.review == ''" in push["if"] and "inputs.limit == ''" in push["if"]
+
+    git(tmp_path, "init", "-b", "main")
+    git(tmp_path, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+        "commit", "--allow-empty", "-m", "initial commit")
+    git(tmp_path, "update-ref", "refs/remotes/origin/main", "HEAD")
+    summary = tmp_path / "summary.md"
+    env = dict(os.environ, GITHUB_STEP_SUMMARY=str(summary), REVIEW_ARTIFACT_URL="https://example.invalid/candidate")
+    result = subprocess.run(["bash", "-e", "-c", withheld["run"]], cwd=tmp_path, env=env, capture_output=True)
+    assert result.returncode == 1 and b"::error" in result.stdout
+    assert env["REVIEW_ARTIFACT_URL"] in summary.read_text()
+    subprocess.run(["bash", "-e", "-c", push["run"]], cwd=tmp_path, env=env, check=True)
+    assert "No new commits to publish" in summary.read_text()
