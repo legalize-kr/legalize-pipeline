@@ -6,13 +6,21 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from functools import wraps
 from pathlib import Path
 from time import sleep
+from urllib.parse import quote
 
 from core.counter import Counter
 from core.github_actions import report_unresolved_history
 from core.quota_budget import ensure_headroom, record_requests
 
 from . import cache, checkpoint
-from .api_client import NoResultError, SourceChanged, UpstreamXMLFailure, _live_detail, get_admrule_detail, search_admrules
+from .api_client import (
+    NoResultError,
+    SourceChanged,
+    UpstreamXMLFailure,
+    _live_detail,
+    get_admrule_detail,
+    search_admrules,
+)
 from .config import ADMRULE_TYPES, CONCURRENT_WORKERS, VALID_ADMRULE_TYPES
 from .detail_xml import parse_detail
 from .git_engine import committed_serials
@@ -158,7 +166,7 @@ def _fetch_detail_task(serial_no: str, counter: Counter, refresh_current: bool =
 
 def fetch_details(entries: list[dict], workers: int = CONCURRENT_WORKERS, limit: int | None = None, *,
                   refresh_current: bool = False, unpublished: set[str] | None = None,
-                  recheck: set[str] | None = None, source_errors: set[str] | None = None) -> Counter:
+                  recheck: set[str] | None = None, source_errors: dict[str, str] | None = None) -> Counter:
     rows = {}
     for entry in entries:
         serial = str(entry.get("행정규칙일련번호", ""))
@@ -183,13 +191,13 @@ def fetch_details(entries: list[dict], workers: int = CONCURRENT_WORKERS, limit:
                     logger.error("%s", exc)
                     counter.inc("errors")
                 else:
-                    source_errors.add(exc.serial)
+                    source_errors[exc.serial] = exc.sha256
     if missing and len(missing) == counter.snapshot_all()["errors"]:
         raise NoResultError(f"Missing live details for {len(missing)} listed revisions: {sorted(missing)[:10]}", missing)
     return counter
 
 
-def _verify_source_errors(errors: set[str], history: list[dict], current: list[dict],
+def _verify_source_errors(errors: dict[str, str], history: list[dict], current: list[dict],
                           unpublished: set[str]) -> list[dict]:
     """Verify uncached history against both inventories and independent live controls."""
     from .snapshot import load_current_snapshot
@@ -198,24 +206,24 @@ def _verify_source_errors(errors: set[str], history: list[dict], current: list[d
     protected = set(previous.get("rules", {}).values()) | {row["행정규칙일련번호"] for row in current}
     rows = {row["행정규칙일련번호"]: row for row in history if row["행정규칙일련번호"] in errors}
     verified = []
-    healthy = set()
+    controls = {}
     for serial in sorted(errors):
         row = rows.get(serial, {})
         group = (row.get("소관부처명"), row.get("발령일자"))
         if (serial in protected or serial not in unpublished or row.get("현행연혁구분") != "연혁"
                 or not row.get("행정규칙ID") or not all(group) or cache.get_detail(serial) is not None):
             raise RuntimeError(f"Cannot defer upstream XML failure for admrule {serial}")
-        if group not in healthy:
+        if group not in controls:
             control = next((r for r in history if (r.get("소관부처명"), r.get("발령일자")) == group
                             and r["행정규칙일련번호"] not in errors and r.get("행정규칙ID")), None)
             if not control:
                 raise RuntimeError(f"No independent control for admrule {serial}")
-            root = parse_detail(_live_detail(control["행정규칙일련번호"]))
-            if root.findtext(".//행정규칙ID") != control["행정규칙ID"]:
-                raise SourceChanged(f"Control identity mismatch for admrule {serial}")
-            healthy.add(group)
-        verified.append({"id": row["행정규칙ID"], "serial": serial, "reason": "upstream_xml_parse_error"})
-        logger.warning("Unresolved historical admrule %s: upstream XML parse error. Will retry on next full fetch.", serial)
+            _live_detail(control["행정규칙일련번호"], expected_id=control["행정규칙ID"])
+            controls[group] = control["행정규칙일련번호"]
+        verified.append({"id": row["행정규칙ID"], "serial": serial, "reason": "upstream_xml_parse_error",
+                         "sha256": errors[serial], "control_serial": controls[group]})
+        logger.warning("Unresolved historical admrule %s: upstream XML parse error, control=%s, sha256=%s. "
+                       "Will retry on next full fetch.", serial, controls[group], errors[serial])
     return verified
 
 
@@ -268,7 +276,7 @@ def refresh(*, published_repo: Path | None = None, workers: int = CONCURRENT_WOR
         missing = listed - set(cache.list_cached_serials())
         required = missing | unpublished | (listed & (_recheck or set()))
         ensure_headroom(expected_requests=len(required) + len(current), corpus="admrules")
-    source_errors = set()
+    source_errors = {}
     counter = fetch_details(entries + current, workers=workers, limit=limit, refresh_current=full_run,
                             unpublished=unpublished, recheck=_recheck,
                             source_errors=source_errors if published is not None else None)
@@ -285,12 +293,17 @@ def refresh(*, published_repo: Path | None = None, workers: int = CONCURRENT_WOR
         selection = write_current_snapshot(current, history_entries=entries, repo=published_repo, workers=workers,
                                            verify_current=verify_current, unresolved_history=unresolved)
         if unresolved:
-            checkpoint.mark_details_unresolved(source_errors)
+            checkpoint.mark_details_unresolved(set(source_errors))
         active = listed | set(selection["rules"].values())
         if withdrawn := (_recheck or set()) - active:
             logger.warning("Missing details now absent from both admrule lists: %s. Preserving history.", sorted(withdrawn))
         prune_stale_cache(active)
-    report_unresolved_history("Administrative rules", len(unresolved))
+    report_unresolved_history("Administrative rules", len(unresolved), details=[
+        f"Rule `{quote(item['id'])}`, revision [{quote(item['serial'])}]"
+        f"(https://www.law.go.kr/LSW/admRulInfoP.do?admRulSeq={quote(item['serial'])}) "
+        f"returned the same upstream XML error page twice. Verified control `{quote(item['control_serial'])}`."
+        for item in unresolved
+    ])
     return listed
 
 

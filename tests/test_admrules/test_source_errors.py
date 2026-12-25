@@ -1,5 +1,6 @@
 """Collection and rendering invariants for defective source responses."""
 
+import hashlib
 import json
 from collections import Counter
 from xml.etree import ElementTree
@@ -47,7 +48,7 @@ def server(tmp_path, monkeypatch):
     monkeypatch.setattr(api_client, "record_requests", lambda count, **kw: attempts.append(count))
 
     def get(url, params, timeout):
-        serial = params["ID"]
+        serial = params.get("ID", params.get("LM"))
         values = replies[serial]
         answer = values[min(calls[serial], len(values) - 1)]
         calls[serial] += 1
@@ -119,15 +120,22 @@ def test_verified_source_error_clears_only_its_stale_checkpoint(server, tmp_path
     assert checkpoint.load()["processed_pages"] == ["old"]
 
 
-def test_only_full_history_can_defer_and_recovered_response_is_retried(server, tmp_path):
+def test_only_full_history_can_defer_and_recovered_response_is_retried(server, tmp_path, monkeypatch):
     replies, calls, *_ = server
+    summary = tmp_path / "summary.md"
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
     assert fetch_cache.refresh(published_repo=tmp_path, workers=1, skip_quota_check=True) == {"1", "2"}
     assert calls["1"] == 2 and calls["2"] >= 1
     assert cache.get_detail("1") is None
     assert checkpoint.get_processed_serials() == {"2"}
     assert snapshot.load_current_snapshot()["rules"] == {"72": "2"}
     assert snapshot.load_current_snapshot()["unresolved_history"] == [
-        {"id": "71", "serial": "1", "reason": "upstream_xml_parse_error"}]
+        {"id": "71", "serial": "1", "reason": "upstream_xml_parse_error",
+         "sha256": hashlib.sha256(PAGE).hexdigest(), "control_serial": "2"}]
+    report = summary.read_text()
+    assert "upstream XML" in report and "admRulSeq=1" in report
+    assert "71" in report and "control" in report and "`2`" in report
+    assert "alert(" not in report and "OC=" not in report
     pending = snapshot.load_current_snapshot()["unresolved_history"]
     daily = snapshot.write_current_snapshot([row("2", "현행")], history_entries=[])
     assert daily["unresolved_history"] == pending
@@ -140,9 +148,44 @@ def test_only_full_history_can_defer_and_recovered_response_is_retried(server, t
     assert not snapshot.load_current_snapshot().get("unresolved_history")
 
 
-@pytest.mark.parametrize("case", ["current", "published", "previous", "control", "cached", "no_repo"])
+@pytest.mark.parametrize("returned_id", [b"99", b""])
+def test_wrong_identity_cannot_resolve_pending_history(server, tmp_path, returned_id):
+    replies, _, history, *_ = server
+    # An earlier revision of an already selected rule bypasses current-body checks.
+    history[0]["행정규칙ID"] = "72"
+    fetch_cache.refresh(published_repo=tmp_path, workers=1, skip_quota_check=True)
+    previous = snapshot.load_current_snapshot()
+    assert previous["unresolved_history"][0]["id"] == "72"
+    replies["1"] = [detail("1").replace(b"71", returned_id)]
+    with pytest.raises(SystemExit):
+        fetch_cache.refresh(published_repo=tmp_path, workers=1, skip_quota_check=True)
+    assert cache.get_detail("1") is None
+    assert "1" not in checkpoint.get_processed_serials()
+    assert snapshot.load_current_snapshot() == previous
+
+
+def test_name_lookup_cannot_classify_an_error_without_a_serial(server):
+    with pytest.raises(requests.RequestException, match="HTML instead of XML"):
+        api_client._request("https://example.org/lawService.do", {"type": "XML", "LM": "1"})
+
+
+def test_two_errors_share_one_verified_control(server, tmp_path):
+    replies, calls, history, _, published = server
+    history.insert(0, row("4"))
+    published.add("4")
+    cache.put_detail("4", detail("4"))
+    replies["4"] = [detail("4")]
+    history.append(row("3"))
+    replies["3"] = [PAGE, PAGE]
+    fetch_cache.refresh(published_repo=tmp_path, workers=1, skip_quota_check=True)
+    pending = snapshot.load_current_snapshot()["unresolved_history"]
+    assert [(item["serial"], item["control_serial"]) for item in pending] == [("1", "4"), ("3", "4")]
+    assert calls["4"] == 1
+
+
+@pytest.mark.parametrize("case", ["current", "published", "previous", "control", "wrong_control_id", "cached", "no_repo"])
 def test_protected_or_uncorroborated_history_stops_refresh(server, tmp_path, case):
-    replies, calls, history, current, published = server
+    replies, _, _, current, published = server
     prior = {"71": "1"} if case == "previous" else {"72": "2"}
     cache.CACHE_DIR.mkdir()
     path = cache.CACHE_DIR / snapshot.SNAPSHOT_NAME
@@ -152,9 +195,9 @@ def test_protected_or_uncorroborated_history_stops_refresh(server, tmp_path, cas
         current.append(row("1", "현행"))
     if case == "published":
         published.add("1")
-    if case == "control":
+    if case in {"control", "wrong_control_id"}:
         cache.put_detail("2", detail("2", live="Y"))
-        replies["2"] = [PAGE]
+        replies["2"] = [PAGE if case == "control" else detail("2").replace(b"72", b"99")]
     if case == "cached":
         cache.put_detail("1", detail("1"))
     with pytest.raises((SystemExit, RuntimeError)):

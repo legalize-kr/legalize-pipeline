@@ -4,7 +4,7 @@ import os
 from pathlib import Path
 
 
-def report_unresolved_history(dataset: str, count: int) -> None:
+def report_unresolved_history(dataset: str, count: int, *, details: list[str] | None = None) -> None:
     """Show confirmed source gaps that remain eligible for a later fetch."""
     summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
     if count and summary_path:
@@ -13,6 +13,9 @@ def report_unresolved_history(dataset: str, count: int) -> None:
                 f"### {dataset} history awaiting source retry\n\n"
                 f"A later cache refresh can retry the missing source details ({count}).\n\n"
             )
+            if details:
+                summary.writelines(f"- {line}\n" for line in details)
+                summary.write("\n")
 
 
 def report_partial_fetch(dataset: str, stats: dict[str, int]) -> None:

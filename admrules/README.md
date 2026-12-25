@@ -42,8 +42,22 @@ retry and failure handling.
 The collector keeps unresolved history out of the detail cache and clears any stale
 completion markers for these rows after the snapshot succeeds. Each full
 refresh retries it, including the daily cache refresh and the weekend action.
-A successful response returns to the usual validation and import path.
+Before caching a fetched history revision, the collector checks the requested
+serial and the rule ID supplied by the history listing. A mismatched or absent
+ID in the detail cannot clear a pending revision when the listing supplies an ID.
 The review report still lists pending serials under `listed_without_xml`.
+
+Each newly verified entry in `unresolved_history` includes the error page's
+`sha256` and the matching agency/date probe's `control_serial`. Older entries
+without these fields remain readable. The Actions summary links to the affected
+revision and identifies the control. A matching digest alone cannot defer a row.
+
+For example, on 2026-12-25 the public detail viewer reported an unmatched
+`<NULL>` element for revisions [2000000002205](https://www.law.go.kr/LSW/admRulLsInfoR.do?admRulSeq=2000000002205),
+[2100000001014](https://www.law.go.kr/LSW/admRulLsInfoR.do?admRulSeq=2100000001014)
+and [2100000001016](https://www.law.go.kr/LSW/admRulLsInfoR.do?admRulSeq=2100000001016).
+The detail API returned only an error page. There were no source XML bytes
+to repair locally. This differs from NUL bytes inside an otherwise available annex.
 
 The collector handles an explicit no-match XML response separately.
 It waits and requests the same serial again. A valid second response follows the normal validation and cache path.

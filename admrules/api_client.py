@@ -1,5 +1,6 @@
 """Thin wrapper around law.go.kr OpenAPI for administrative rules."""
 
+import hashlib
 import logging
 import re
 from threading import Lock
@@ -50,9 +51,10 @@ class NoResultError(SourceChanged):
 class UpstreamXMLFailure(RuntimeError):
     """The detail service returned the same XML parsing error page twice."""
 
-    def __init__(self, serial: str):
+    def __init__(self, serial: str, page: bytes):
         super().__init__(f"Repeated upstream XML parsing failure for admrule {serial}")
         self.serial = serial
+        self.sha256 = hashlib.sha256(page).hexdigest()
 
 
 def _xml_error_page(content: bytes) -> bool:
@@ -84,7 +86,9 @@ def _request(url: str, params: dict) -> requests.Response:
             if attempts == 1 and _xml_error_page(response.content):
                 first_page = response.content
             elif attempts == 2 and first_page and response.content == first_page:
-                raise UpstreamXMLFailure(params["ID"]) from error
+                if not params.get("ID"):
+                    return True  # A name lookup cannot identify a missing revision.
+                raise UpstreamXMLFailure(params["ID"], first_page) from error
         return False
 
     detail = url.endswith("/lawService.do")
@@ -189,14 +193,17 @@ def get_admrule_detail(serial_no: str | int, *, refresh: bool = False, listing: 
         logger.debug("Cache hit: admrule detail serial_no=%s", serial_no)
         return cached
 
+    # The current selection rechecks competing live IDs separately. Older
+    # history can bypass that selection entirely, so validate it before caching.
+    expected_id = listing.get("행정규칙ID") if listing and listing.get("현행연혁구분") == "연혁" else None
     try:
-        raw = _live_detail(serial_no)
+        raw = _live_detail(serial_no, expected_id=expected_id)
     except NoResultError:
         # Even an explicit no-match can be transient during a source update.
         logger.warning("Rechecking empty admrule detail for ID=%s", serial_no)
         sleep(BACKOFF_BASE_SECONDS)
         try:
-            raw = _live_detail(serial_no)
+            raw = _live_detail(serial_no, expected_id=expected_id)
         except UpstreamXMLFailure as exc:
             raise SourceChanged(f"Inconsistent detail errors for ID={serial_no}") from exc
         logger.info("Recovered admrule detail on retry for ID=%s", serial_no)
@@ -211,7 +218,7 @@ def get_admrule_detail(serial_no: str | int, *, refresh: bool = False, listing: 
     return raw
 
 
-def _live_detail(serial_no: str) -> bytes:
+def _live_detail(serial_no: str, *, expected_id: str | None = None) -> bytes:
     resp = _request(f"{LAW_API_BASE}/lawService.do", {
         "target": "admrul",
         "ID": serial_no,
@@ -226,6 +233,8 @@ def _live_detail(serial_no: str) -> bytes:
     returned_serial = root.findtext(".//행정규칙일련번호") or root.findtext(".//ID")
     if returned_serial != serial_no:
         raise RuntimeError(f"admrule detail serial mismatch: requested={serial_no} returned={returned_serial}")
+    if expected_id and root.findtext(".//행정규칙ID") != expected_id:
+        raise SourceChanged(f"Admrule identity mismatch for {expected_id}/{serial_no}")
     return raw
 
 
