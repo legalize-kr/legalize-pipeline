@@ -203,8 +203,12 @@ def run(
     id_probe_horizon: int = 0,
     refresh_recent: bool = False,
     check_full_list: bool = False,
+    requested_ids: set[str] | None = None,
 ) -> dict:
     """Run incremental update. Returns stats dict."""
+    requested_ids = requested_ids or set()
+    if requested_ids and not check_full_list:
+        raise ValueError("Explicit retries require the full precedent inventory")
     reset_path_registry()
 
     # Step 1: find recent and high-ID-window precedents.
@@ -224,6 +228,8 @@ def run(
     retry_ids = set()
     if check_full_list:
         listed = set(fetch_all_ids(display=500))
+        if unknown := requested_ids - listed:
+            raise ValueError(f"Requested precedent IDs absent from the listing: {sorted(unknown)}")
         existing = {str(i) for i in _iter_repo_serials(output_dir)}
         unpublished = listed - existing
         cached = set(cache.list_cached_ids())
@@ -236,7 +242,9 @@ def run(
                 i for i in scheduled_rechecks(unpublished & no_result_ids)
                 if i not in cached or parse_precedent_xml(cache.get_detail(i)) is None
             }
-            unavailable -= retry_ids
+        # A manually verified recovery need not wait for its next rotation.
+        retry_ids.update(requested_ids & unpublished)
+        unavailable -= retry_ids
         inventory = [{"판례일련번호": i, "_source": "inventory"} for i in unpublished - unavailable]
         logger.info("Full precedent inventory: listed=%d unpublished=%d unavailable=%d",
                     len(listed), len(unpublished), len(unavailable))
@@ -304,7 +312,7 @@ def run(
                 committed += 1
 
         except NoResultError:
-            if prec_id in listed:
+            if prec_id in listed and prec_id not in requested_ids:
                 unavailable.add(prec_id)
             if (from_date_search or prec_id in listed) and prec_id not in no_result_ids:
                 cache.add_no_result_id(prec_id)
@@ -354,6 +362,8 @@ def main() -> None:
     parser.add_argument("--output-dir", type=Path, default=PRECEDENT_KR_DIR)
     parser.add_argument("--check-full-list", action="store_true",
                         help="Discover and verify listed decisions outside both incremental windows")
+    parser.add_argument("--retry-ids", default="",
+                        help="Comma-separated listed IDs to retry and require in HEAD with --check-full-list")
     parser.add_argument(
         "--id-overlap",
         type=int,
@@ -372,6 +382,9 @@ def main() -> None:
         help="Bypass cache for date-search candidates to detect upstream edits",
     )
     args = parser.parse_args()
+    requested_ids = {s.strip() for s in args.retry_ids.split(",")} if args.retry_ids else set()
+    if any(not re.fullmatch(r"[0-9]+", s) for s in requested_ids):
+        parser.error("--retry-ids requires comma-separated numeric IDs")
 
     stats = run(
         days=args.days,
@@ -381,6 +394,7 @@ def main() -> None:
         id_probe_horizon=args.id_probe_horizon,
         refresh_recent=args.refresh_recent,
         check_full_list=args.check_full_list,
+        requested_ids=requested_ids,
     )
     print(
         f"found={stats['found']} date_found={stats['date_found']} "

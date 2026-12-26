@@ -17,6 +17,11 @@ on:
         description: 'ID probe horizon above current max 판례일련번호'
         required: false
         default: '500'
+      retry_ids:
+        description: 'Comma-separated listed precedent IDs to retry and require in HEAD'
+        type: string
+        required: false
+        default: ''
 
 permissions:
   contents: write
@@ -79,6 +84,7 @@ jobs:
         working-directory: ${{ env.PIPELINE_REPO }}
         env:
           LAW_OC: ${{ secrets.LAW_OC }}
+          RETRY_IDS: ${{ inputs.retry_ids }}
         run: |
           . "$WORKSPACE_ROOT/.venv/bin/activate"
           python -m precedents.update \
@@ -86,6 +92,7 @@ jobs:
             --id-overlap ${{ inputs.id_overlap || '2000' }} \
             --id-probe-horizon ${{ inputs.id_probe_horizon || '500' }} \
             --check-full-list \
+            --retry-ids "$RETRY_IDS" \
             --refresh-recent
 
       - name: Validate filename byte-length invariant (NAME_MAX)

@@ -324,6 +324,79 @@ def test_daily_recovers_legacy_no_match_xml_during_rotation(tmp_path, monkeypatc
     assert update_mod.cache.get_detail(serial) == _valid_prec_xml(serial)
 
 
+def test_manual_retry_bypasses_old_no_matches_without_widening_the_window(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from precedents import api_client
+
+    monkeypatch.setattr(update_mod.cache, "PREC_CACHE_DIR", tmp_path / "cache")
+    monkeypatch.setattr(update_mod, "_collect_recent_ids", lambda days: [])
+    monkeypatch.setattr(update_mod, "fetch_all_ids", lambda **kwargs: ["101", "102", "103"])
+    monkeypatch.setattr(update_mod, "scheduled_rechecks", lambda ids: set())
+    monkeypatch.setattr(update_mod, "commit_precedent", lambda *args, **kwargs: "published")
+    calls = []
+    budgets = []
+    monkeypatch.setattr(update_mod, "ensure_headroom", lambda **kw: budgets.append(kw["expected_requests"]))
+    monkeypatch.setattr(update_mod, "record_requests", lambda *a, **kw: None)
+
+    def request(url, params):
+        calls.append(params["ID"])
+        return SimpleNamespace(content=_valid_prec_xml(params["ID"], case_no="2024다" + params["ID"]))
+
+    monkeypatch.setattr(api_client, "_request", request)
+    for serial in ("101", "102", "103"):
+        update_mod.cache.add_no_result_id(serial)
+    update_mod.cache.put_detail("102", "<Law>일치하는 판례가 없습니다.</Law>".encode())
+    monkeypatch.setattr(sys, "argv", [
+        "precedents.update", "--output-dir", str(tmp_path), "--check-full-list",
+        "--refresh-recent", "--retry-ids", "102, 101,102",
+    ])
+    update_mod.main()
+    update_mod.main()
+    assert calls == ["101", "102"]
+    assert budgets == [2, 0]
+    assert update_mod.cache.load_no_result_ids() == {"103"}
+    assert set(update_mod._iter_repo_serials(tmp_path)) == {101, 102}
+
+
+def test_explicit_retry_cannot_succeed_on_another_no_match(tmp_path, monkeypatch):
+    monkeypatch.setattr(update_mod.cache, "PREC_CACHE_DIR", tmp_path / "cache")
+    monkeypatch.setattr(update_mod, "_collect_recent_ids", lambda days: [])
+    monkeypatch.setattr(update_mod, "fetch_all_ids", lambda **kwargs: ["101"])
+    monkeypatch.setattr(update_mod, "record_requests", lambda *a, **kw: None)
+    update_mod.cache.add_no_result_id("101")
+
+    def unavailable(serial, *, refresh):
+        assert refresh
+        raise update_mod.NoResultError(serial, "no match")
+
+    monkeypatch.setattr(update_mod, "get_precedent_detail", unavailable)
+    monkeypatch.setattr(sys, "argv", [
+        "precedents.update", "--output-dir", str(tmp_path), "--check-full-list", "--retry-ids", "101",
+    ])
+    with pytest.raises(SystemExit, match="missing=1"):
+        update_mod.main()
+    assert update_mod.cache.load_no_result_ids() == {"101"}
+
+
+def test_explicit_retry_rejects_unlisted_ids_before_writing(tmp_path, monkeypatch):
+    monkeypatch.setattr(update_mod, "_collect_recent_ids", lambda days: [])
+    monkeypatch.setattr(update_mod, "fetch_all_ids", lambda **kwargs: ["101"])
+    with pytest.raises(ValueError, match="full precedent inventory"):
+        update_mod.run(output_dir=tmp_path, requested_ids={"101"})
+    with pytest.raises(ValueError, match="absent from the listing.*102"):
+        update_mod.run(output_dir=tmp_path, check_full_list=True, requested_ids={"101", "102"})
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("ids", ["101,,102", "101,abc", "101;echo"])
+def test_explicit_retry_rejects_invalid_input(monkeypatch, ids):
+    monkeypatch.setattr(sys, "argv", ["precedents.update", "--check-full-list", "--retry-ids", ids])
+    with pytest.raises(SystemExit) as error:
+        update_mod.main()
+    assert error.value.code == 2
+
+
 @pytest.mark.parametrize("response", ["uncommitted", "wrong_serial"])
 def test_daily_cli_rejects_a_listed_decision_missing_from_head(tmp_path, monkeypatch, response):
     subprocess.run(["git", "init", "-q", "-b", "main", str(tmp_path)], check=True)

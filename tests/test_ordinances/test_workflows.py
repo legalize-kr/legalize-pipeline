@@ -81,6 +81,11 @@ def test_daily_precedent_update_verifies_full_list_before_push():
     text = Path(".github/workflows/daily-precedent-update.yml").read_text(encoding="utf-8")
     assert text.index("python -m precedents.update") < text.index("--check-full-list") < text.index("git push")
     assert "--refresh-recent" in text
+    workflow = yaml.load(text, Loader=yaml.BaseLoader)
+    assert workflow["on"]["workflow_dispatch"]["inputs"]["retry_ids"]["default"] == ""
+    step = next(s for s in workflow["jobs"]["update"]["steps"] if s["name"] == "Run precedent update")
+    assert step["env"]["RETRY_IDS"] == "${{ inputs.retry_ids }}"
+    assert '--retry-ids "$RETRY_IDS"' in step["run"]
 
 
 def test_limited_administrative_and_ordinance_probes_cannot_push():
