@@ -18,6 +18,7 @@ def test_cache_workflows_preserve_all_pending_runs():
         assert workflow["concurrency"]["group"] == "workspace-cache"
         assert workflow["concurrency"]["cancel-in-progress"] == "false"
         assert workflow["concurrency"]["queue"] == "max"
+        assert workflow["env"]["LAW_API_DAILY_BUDGET"] == "300000"
 
 
 def test_daily_cache_refresh_resumes_bounded_ordinance_history_backfill():
@@ -71,8 +72,15 @@ def test_daily_ordinance_update_still_updates_validates_and_pushes():
     validate = text.index("python -m ordinances.validate")
     push = text.index("git push")
     assert update < validate < push
-    assert "--days 14 --commit" in text
+    assert '--limit "$LIMIT" --days 14 --commit' in text
+    assert '"$ORDINANCE_KR_REPO" --days 14 --commit' in text
     assert "git log origin/main..HEAD --oneline" in text
+
+
+def test_daily_precedent_update_verifies_full_list_before_push():
+    text = Path(".github/workflows/daily-precedent-update.yml").read_text(encoding="utf-8")
+    assert text.index("python -m precedents.update") < text.index("--check-full-list") < text.index("git push")
+    assert "--refresh-recent" in text
 
 
 def test_limited_administrative_and_ordinance_probes_cannot_push():
@@ -92,7 +100,7 @@ def test_daily_laws_update_has_time_for_existing_backfill_and_audits():
 
     yaml.compose(text)
     assert "timeout-minutes: 360" in text
-    update = text.index("python -m laws.update --days 14 --backfill-missing-from-cache")
+    update = text.index("python -m laws.update --days 14 --check-full-list --backfill-missing-from-cache")
     validate = text.index("python -m laws.validate")
     cache_audit = text.index("python -m laws.audit_cache_vs_repo")
     history_audit = text.index("python -m laws.audit_history_vs_git")

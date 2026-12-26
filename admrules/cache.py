@@ -1,5 +1,6 @@
 """File-based cache for raw administrative rule XML responses."""
 
+import hashlib
 import os
 from pathlib import Path
 
@@ -26,6 +27,13 @@ def put_detail(serial_no: str, content: bytes) -> None:
     path = _detail_path(str(serial_no))
     path.parent.mkdir(parents=True, exist_ok=True)
     atomic_write_bytes(path, content)
+
+
+def preserve_superseded(serial_no: str, raw: bytes) -> None:
+    """Keep the old source outside the active and retired compiler inputs."""
+    archive = CACHE_DIR / "superseded" / serial_no
+    archive.mkdir(parents=True, exist_ok=True)
+    atomic_write_bytes(archive / f"{hashlib.sha256(raw).hexdigest()}.xml", raw)
 
 
 def list_cached_serials() -> list[str]:

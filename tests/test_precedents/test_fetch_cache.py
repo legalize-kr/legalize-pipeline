@@ -19,6 +19,7 @@ def patch_prec_cache_dir(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(prec_cache, "PREC_CACHE_DIR", prec_dir)
     monkeypatch.setattr(fetch_cache_mod, "PREC_CACHE_DIR", prec_dir)
     monkeypatch.setattr(fetch_cache_mod, "_IDS_PATH", prec_dir / "precedent_ids.json")
+    monkeypatch.setattr(fetch_cache_mod, "record_requests", lambda *args, **kwargs: None)
 
 
 def _make_search_result(ids: list[str], total: int, page: int = 1) -> dict:
@@ -30,11 +31,7 @@ def _make_search_result(ids: list[str], total: int, page: int = 1) -> dict:
 
 
 def test_fetch_all_ids_pagination(tmp_path: Path):
-    """fetch_all_ids pages through results and collects all IDs.
-
-    The loop condition is: break when page*100 >= total OR no precedents returned.
-    With display=100, a single page of 3 results out of total=3 covers everything.
-    """
+    """A short final page is complete when all reported IDs were returned."""
     page1 = _make_search_result(["1", "2", "3"], total=3)
 
     with patch("precedents.fetch_cache.search_precedents", return_value=page1):
@@ -56,6 +53,20 @@ def test_fetch_all_ids_saves_file(tmp_path: Path):
     assert set(data["ids"]) == {"111", "222"}
     assert data["total"] == 2
     assert "collected_at" in data
+
+
+@pytest.mark.parametrize("last", [
+    _make_search_result([], 2, 2), _make_search_result(["1"], 2, 2),
+    _make_search_result(["2"], 3, 2), _make_search_result(["2"], 2, 1),
+    _make_search_result([""], 2, 2),
+])
+def test_partial_or_inconsistent_list_cannot_replace_inventory(last):
+    fetch_cache_mod._IDS_PATH.write_text("previous")
+    pages = [_make_search_result(["1"], 2), last]
+    with patch("precedents.fetch_cache.search_precedents", side_effect=pages):
+        with pytest.raises(RuntimeError, match="precedent"):
+            fetch_cache_mod.fetch_all_ids(display=1)
+    assert fetch_cache_mod._IDS_PATH.read_text() == "previous"
 
 
 def test_fetch_detail_task_skip_cached(tmp_path: Path):

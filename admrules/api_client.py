@@ -214,6 +214,8 @@ def get_admrule_detail(serial_no: str | int, *, refresh: bool = False, listing: 
                 or listing is not None and any(listing.get(key) != root.findtext(".//" + key) for key in fields)):
             raise SourceChanged(f"Invalid detail with NUL annex titles for ID={serial_no}")
         logger.info("Verified admrule %s with NUL-only annex titles; preserving original XML", serial_no)
+    if cached and expected_id and parse_detail(cached).findtext(".//행정규칙ID") != expected_id:
+        cache.preserve_superseded(serial_no, cached)
     cache.put_detail(serial_no, raw)
     return raw
 

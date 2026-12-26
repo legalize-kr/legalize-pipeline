@@ -1,6 +1,7 @@
 """Tests for deterministic precedent update ordering."""
 
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -213,6 +214,149 @@ def test_run_refreshes_recent_candidates_and_allows_update_commits(monkeypatch, 
     assert stats["committed"] == 1
     assert calls == [("101", True)]
     assert committed == [True]
+
+
+def test_daily_inventory_recovers_an_old_low_serial_and_checks_head(tmp_path, monkeypatch):
+    from precedents import fetch_cache
+
+    repo = tmp_path / "repo"
+    subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True)
+    for key, value in [("user.name", "Test"), ("user.email", "test@example.invalid")]:
+        subprocess.run(["git", "-C", str(repo), "config", key, value], check=True)
+    (repo / "current.md").write_text("---\n판례일련번호: '630347'\n---\n")
+    (repo / "README.md").write_text("Example\n---\n판례일련번호: 602115\n---\n")
+    subprocess.run(["git", "-C", str(repo), "add", "current.md", "README.md"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-qm", "initial"], check=True)
+    directory = tmp_path / "precedent"
+    summary = tmp_path / "summary.md"
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
+    monkeypatch.setattr(update_mod.cache, "PREC_CACHE_DIR", directory)
+    monkeypatch.setattr(fetch_cache, "PREC_CACHE_DIR", directory)
+    monkeypatch.setattr(fetch_cache, "_IDS_PATH", directory / "precedent_ids.json")
+    monkeypatch.setattr(fetch_cache, "search_precedents", lambda **kwargs: {
+        "page": 1, "totalCnt": 3,
+        "precedents": [{"판례일련번호": s} for s in ("630347", "602115", "602117")],
+    })
+    monkeypatch.setattr(update_mod, "_collect_recent_ids", lambda days: [])
+    update_mod.cache.add_no_result_id("602115")
+    update_mod.cache.add_no_result_id("602117")
+    update_mod.cache.put_detail("602115", _valid_prec_xml("602115").replace(b"20240101", b"19920121"))
+    update_mod.cache.put_detail("630346", _valid_prec_xml("630346"))
+    update_mod.cache.put_detail("630347", _valid_prec_xml("630347"))
+    # The date and high-ID windows cannot reach this recovered decision.
+    stats = update_mod.run(output_dir=repo, check_full_list=True)
+    assert stats["committed"] == 1
+    assert stats["missing"] == stats["errors"] == 0
+    assert stats["unavailable"] == 1
+    assert stats["restored"] == 1
+    assert update_mod.cache.load_no_result_ids() == {"602117"}
+    assert "| Confirmed in HEAD | 2 |" in summary.read_text()
+    assert set(update_mod._iter_repo_serials(repo)) == {602115, 630347}
+    recovered = next((repo / "민사").rglob("*.md"))
+    assert "\n선고일자: 1992-01-21\n" in recovered.read_text()
+    assert update_mod.run(output_dir=repo, check_full_list=True)["committed"] == 0
+
+
+def test_daily_id_probe_cannot_replace_a_published_decision_from_stale_xml(tmp_path, monkeypatch):
+    serial = "618473"
+    monkeypatch.setattr(update_mod.cache, "PREC_CACHE_DIR", tmp_path / "cache")
+    monkeypatch.setattr(update_mod, "_iter_repo_serials", lambda output_dir: [int(serial)])
+    monkeypatch.setattr(update_mod, "fetch_all_ids", lambda **kwargs: [serial])
+    monkeypatch.setattr(update_mod, "_collect_recent_ids", lambda days: [])
+    monkeypatch.setattr(update_mod, "_collect_id_window_ids", lambda *a, **kw: [
+        {"판례일련번호": serial, "_source": "id_window"},
+    ])
+    monkeypatch.setattr(update_mod, "commit_precedent", lambda *args, **kw: "unexpected")
+    stale = _valid_prec_xml(serial)
+    update_mod.cache.put_detail(serial, stale)
+    parsed = update_mod.parse_precedent_xml(stale)
+    update_mod.reset_path_registry()
+    path = tmp_path / update_mod.get_precedent_path(parsed)
+    path.parent.mkdir(parents=True)
+    path.write_text(update_mod.precedent_to_markdown(parsed).replace("본문", "정정된 본문"))
+    before = path.read_bytes()
+    stats = update_mod.run(output_dir=tmp_path, check_full_list=True, refresh_recent=True)
+    assert stats["covered"] == 1
+    assert stats["committed"] == stats["missing"] == stats["errors"] == 0
+    assert path.read_bytes() == before
+
+
+def test_daily_rechecks_a_rotating_slice_of_older_no_matches(tmp_path, monkeypatch):
+    ids = [str(i) for i in range(1000, 1031)]
+    calls = []
+    monkeypatch.setattr(update_mod.cache, "PREC_CACHE_DIR", tmp_path / "cache")
+    monkeypatch.setattr(update_mod.cache, "load_no_result_ids", lambda: set(ids))
+    monkeypatch.setattr(update_mod, "fetch_all_ids", lambda **kwargs: ids)
+    monkeypatch.setattr(update_mod, "_collect_recent_ids", lambda days: [])
+    monkeypatch.setattr(update_mod, "record_requests", lambda *args, **kwargs: None)
+    monkeypatch.setattr(update_mod, "commit_precedent", lambda *args, **kwargs: "published")
+
+    def detail(serial, *, refresh):
+        assert refresh
+        calls.append(serial)
+        return _valid_prec_xml(serial)
+
+    monkeypatch.setattr(update_mod, "get_precedent_detail", detail)
+    stats = update_mod.run(output_dir=tmp_path, check_full_list=True, refresh_recent=True)
+    assert len(calls) == stats["committed"] == stats["retried"] == stats["covered"] == 1
+    assert stats["unavailable"] == 30
+    assert stats["errors"] == stats["missing"] == 0
+
+
+def test_daily_recovers_legacy_no_match_xml_during_rotation(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from precedents import api_client
+
+    bucket = update_mod.datetime.now(update_mod._KST).toordinal() % 31
+    serial = str(3100 + bucket)
+    monkeypatch.setattr(update_mod.cache, "PREC_CACHE_DIR", tmp_path / "cache")
+    update_mod.cache.add_no_result_id(serial)
+    update_mod.cache.put_detail(serial, "<Law>일치하는 판례가 없습니다.</Law>".encode())
+    monkeypatch.setattr(update_mod, "_collect_recent_ids", lambda days: [])
+    monkeypatch.setattr(update_mod, "fetch_all_ids", lambda **kwargs: [serial])
+    monkeypatch.setattr(update_mod, "record_requests", lambda *args, **kwargs: None)
+    monkeypatch.setattr(update_mod, "commit_precedent", lambda *args, **kwargs: "published")
+    monkeypatch.setattr(api_client, "_request", lambda url, params: SimpleNamespace(content=_valid_prec_xml(params["ID"])))
+    stats = update_mod.run(output_dir=tmp_path, check_full_list=True, refresh_recent=True)
+    assert stats["retried"] == stats["committed"] == stats["covered"] == 1
+    assert stats["unavailable"] == stats["missing"] == stats["errors"] == 0
+    assert update_mod.cache.get_detail(serial) == _valid_prec_xml(serial)
+
+
+@pytest.mark.parametrize("response", ["uncommitted", "wrong_serial"])
+def test_daily_cli_rejects_a_listed_decision_missing_from_head(tmp_path, monkeypatch, response):
+    subprocess.run(["git", "init", "-q", "-b", "main", str(tmp_path)], check=True)
+    subprocess.run(["git", "-C", str(tmp_path), "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                    "commit", "-q", "--allow-empty", "-m", "initial"], check=True)
+    monkeypatch.setattr(update_mod, "fetch_all_ids", lambda **kwargs: ["101"])
+    monkeypatch.setattr(update_mod, "_collect_recent_ids", lambda days: [])
+    monkeypatch.setattr(update_mod.cache, "PREC_CACHE_DIR", tmp_path / "cache")
+    update_mod.cache.put_detail("101", _valid_prec_xml("102" if response == "wrong_serial" else "101"))
+    monkeypatch.setattr(update_mod, "commit_precedent", lambda *a, **kw: None)
+    monkeypatch.setattr(sys, "argv", ["precedents.update", "--output-dir", str(tmp_path), "--check-full-list"])
+    with pytest.raises(SystemExit, match="missing=1"):
+        update_mod.main()
+    assert bool(list(tmp_path.rglob("*.md"))) == (response == "uncommitted")
+
+
+@pytest.mark.parametrize("date_line", ["선고일자: 2024-01-01", "선고일자: '2024-01-01'"])
+def test_refresh_skips_date_quoting_only_changes(tmp_path, monkeypatch, date_line):
+    raw = _valid_prec_xml("101")
+    parsed = update_mod.parse_precedent_xml(raw)
+    update_mod.reset_path_registry()
+    path = tmp_path / update_mod.get_precedent_path(parsed)
+    path.parent.mkdir(parents=True)
+    previous = update_mod.precedent_to_markdown(parsed)
+    previous = "\n".join(date_line if line.startswith("선고일자: ") else line for line in previous.split("\n"))
+    path.write_text(previous)
+    monkeypatch.setattr(update_mod, "_collect_recent_ids", lambda days: [{"판례일련번호": "101"}])
+    monkeypatch.setattr(update_mod.cache, "load_no_result_ids", lambda: set())
+    monkeypatch.setattr(update_mod, "get_precedent_detail", lambda *args, **kwargs: raw)
+    monkeypatch.setattr(update_mod, "commit_precedent", lambda *args, **kwargs: pytest.fail("format-only commit"))
+    assert update_mod.run(output_dir=tmp_path, refresh_recent=True)["committed"] == 0
+    assert path.read_text() == previous
+
 
 def test_import_dedup_uses_exact_serial_on_current_branch(tmp_path):
     from precedents.git_engine import commit_precedent

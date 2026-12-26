@@ -83,6 +83,25 @@ def test_failed_recheck_cannot_import_cached_unpublished_history(verified_no_res
     assert fetch_cache.checkpoint.get_processed_serials() == set()
 
 
+def test_reassigned_historical_id_refreshes_an_already_published_serial(verified_no_result):
+    serial = "2100000259202"
+    rows = [{"행정규칙일련번호": serial, "행정규칙ID": "2119231", "현행연혁구분": "연혁"}]
+    old = (f"<AdmRulService><행정규칙일련번호>{serial}</행정규칙일련번호>"
+           "<행정규칙ID>88364</행정규칙ID></AdmRulService>").encode()
+    new = old.replace(b"88364", b"2119231")
+    fetch_cache.cache.put_detail(serial, old)
+    verified_no_result.return_value = SimpleNamespace(content=old)
+    assert fetch_cache.fetch_details(rows, workers=1).snapshot() == (0, 0, 1)
+    assert fetch_cache.cache.get_detail(serial) == old
+    verified_no_result.return_value = SimpleNamespace(content=new)
+    assert fetch_cache.fetch_details(rows, workers=1).snapshot() == (0, 1, 0)
+    assert fetch_cache.cache.get_detail(serial) == new
+    assert fetch_cache.fetch_details(rows, workers=1).snapshot() == (1, 0, 0)
+    archive = fetch_cache.cache.CACHE_DIR / "superseded" / serial
+    assert [path.read_bytes() for path in archive.glob("*.xml")] == [old]
+    assert verified_no_result.call_count == 2
+
+
 def test_unverified_no_result_remains_an_error(verified_no_result):
     counter = Counter()
     fetch_cache._fetch_detail_task("2100000287625", counter)

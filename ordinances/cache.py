@@ -5,6 +5,7 @@ Older cache files may still be keyed by ``자치법규ID``; callers decide which
 cache key to use.
 """
 
+import hashlib
 import json
 import os
 import shutil
@@ -30,11 +31,32 @@ def detail_path(cache_key: str, *, historical: bool = False) -> Path:
     return parent / f"{cache_key}.xml"
 
 
-def _serial_from_raw(raw: bytes) -> str:
+def _detail_revision(raw: bytes) -> tuple[str, str, str, str, bool]:
     try:
-        return (ElementTree.fromstring(raw).findtext(".//자치법규일련번호") or "").strip()
+        root = ElementTree.fromstring(raw)
     except ElementTree.ParseError:
-        return ""
+        return "", "", "", "", False
+    kind = root.findtext(".//제개정정보") or root.findtext(".//제개정구분명") or root.findtext(".//제개정구분")
+    return (
+        (root.findtext(".//자치법규ID") or "").strip(),
+        (root.findtext(".//자치법규일련번호") or "").strip(),
+        (root.findtext(".//공포일자") or "").strip(),
+        (kind or "").strip(),
+        any((node.text or "").strip() for node in root.iter() if node.tag in {"조문내용", "조내용", "부칙내용"}),
+    )
+
+
+def matches_detail(
+    raw: bytes, ordinance_id: str, mst: str, entry: dict | None = None, *, require_text: bool = False,
+) -> bool:
+    """A source correction can keep the same serial, even for a repeal."""
+    identity, serial, day, kind, has_text = _detail_revision(raw)
+    if identity != ordinance_id or (mst and serial != mst) or (require_text and not has_text):
+        return False
+    return not entry or (
+        (not entry.get("공포일자") or day == entry["공포일자"])
+        and (not entry.get("제개정구분명") or kind == entry["제개정구분명"])
+    )
 
 
 def get_detail(cache_key: str, *, historical: bool = False) -> bytes | None:
@@ -46,7 +68,7 @@ def get_detail(cache_key: str, *, historical: bool = False) -> bytes | None:
         legacy_path = detail_path(key)
         if legacy_path.exists():
             raw = legacy_path.read_bytes()
-            if _serial_from_raw(raw) == key:
+            if _detail_revision(raw)[1] == key:
                 return raw
     return None
 
@@ -54,6 +76,33 @@ def get_detail(cache_key: str, *, historical: bool = False) -> bytes | None:
 def put_detail(cache_key: str, content: bytes, *, historical: bool = False) -> None:
     path = detail_path(str(cache_key), historical=historical)
     path.parent.mkdir(parents=True, exist_ok=True)
+    if historical and path.is_file():
+        old = path.read_bytes()
+        if old == content:
+            return
+        old_id, old_serial, old_day, old_kind, old_text = _detail_revision(old)
+        new_id, serial, day, kind, text = _detail_revision(content)
+        if (serial == old_serial == str(cache_key) and serial.isdecimal()
+                and old_id.isdecimal() and new_id.isdecimal()
+                and (old_id, old_day, old_kind, old_text) != (new_id, day, kind, text)):
+            if old_id == new_id and old_text and not text and "폐지" not in kind:
+                raise ValueError(f"Refusing to discard existing ordinance text for MST={serial}")
+            # A legacy ID file can be a hard link to the old serial file.
+            # Preserve both responses outside the two compiler input globs.
+            archive = CACHE_DIR / "superseded" / serial
+            archive.mkdir(parents=True, exist_ok=True)
+            atomic_write_bytes(archive / f"{old_id}-{hashlib.sha256(old).hexdigest()}.xml", old)
+            legacy = detail_path(old_id)
+            if legacy.is_file():
+                previous = legacy.read_bytes()
+                if matches_detail(previous, old_id, serial):
+                    backup = archive / f"{old_id}-{hashlib.sha256(previous).hexdigest()}.xml"
+                    if new_id != old_id:
+                        legacy.replace(backup)
+                    else:
+                        if previous != old:
+                            atomic_write_bytes(backup, previous)
+                        atomic_write_bytes(legacy, content)
     atomic_write_bytes(path, content)
 
 
@@ -72,7 +121,7 @@ def seed_history_from_current() -> dict[str, int]:
     for source in CACHE_DIR.glob("*.xml"):
         try:
             raw = source.read_bytes()
-            serial = _serial_from_raw(raw)
+            serial = _detail_revision(raw)[1]
             if not serial:
                 stats["skipped"] += 1
                 continue
@@ -137,3 +186,10 @@ def add_no_result_serial(serial: str) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open("a", encoding="utf-8") as file:
             file.write(f"{serial}\n")
+
+
+def clear_no_result_serials(restored: set[str]) -> None:
+    """Retire only confirmed recoveries, preserving other workers' new entries."""
+    with _no_result_lock:
+        remaining = load_no_result_serials() - restored
+        atomic_write_text(_no_result_serials_path(), "".join(f"{s}\n" for s in sorted(remaining)))

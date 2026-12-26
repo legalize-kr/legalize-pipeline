@@ -31,6 +31,7 @@ env:
   LEGALIZE_CACHE_DIR: ${{ secrets.LEGALIZE_CACHE_DIR }}
   PRECEDENT_KR_REPO: ${{ github.workspace }}/LEGALIZE-KR-WORKSPACE-ROOT/precedent-kr
   PIPELINE_REPO: ${{ github.workspace }}/LEGALIZE-KR-WORKSPACE-ROOT/legalize-pipeline
+  LAW_API_DAILY_BUDGET: '300000'
 
 jobs:
   update:
@@ -84,6 +85,7 @@ jobs:
             --days ${{ inputs.days || '180' }} \
             --id-overlap ${{ inputs.id_overlap || '2000' }} \
             --id-probe-horizon ${{ inputs.id_probe_horizon || '500' }} \
+            --check-full-list \
             --refresh-recent
 
       - name: Validate filename byte-length invariant (NAME_MAX)

@@ -67,7 +67,7 @@ def search_precedents(
         raise RuntimeError(f"API error (search page {page}): {result} - {root.findtext('msg', '')}")
 
     total = root.findtext("totalCnt", "0")
-    page_num = root.findtext("page", "1")
+    page_num = root.findtext("page", "0")
 
     precedents = []
     for item in root.findall(".//prec"):
@@ -115,28 +115,24 @@ def get_precedent_detail(prec_id: str | int, *, refresh: bool = False) -> bytes:
     """
     prec_id = str(prec_id)
 
-    cached = cache.get_detail(prec_id)
-    if cached and not refresh:
-        logger.debug(f"Cache hit: detail prec_id={prec_id}")
-        return cached
+    cached = None if refresh else cache.get_detail(prec_id)
+    if cached is None:
+        params = {"target": "prec", "ID": prec_id, "type": "XML"}
+        raw = _request(f"{LAW_API_BASE}/lawService.do", params).content
+    else:
+        raw = cached
 
-    params = {
-        "target": "prec",
-        "ID": prec_id,
-        "type": "XML",
-    }
-    resp = _request(f"{LAW_API_BASE}/lawService.do", params)
-    raw = resp.content
-
+    # Older caches can contain the API's explicit no-match XML.
     root = ElementTree.fromstring(raw)
     result = root.findtext("result")
     if result and "실패" in result:
         raise RuntimeError(f"API error for prec_id {prec_id}: {result} - {root.findtext('msg', '')}")
 
-    if root.tag != "PrecService":
-        # Upstream returns <Law>일치하는 판례가 없습니다...</Law> for some IDs.
-        # Treat any non-PrecService root as a no-result response and do not cache.
-        raise NoResultError(prec_id, (root.text or "").strip() or f"unexpected root <{root.tag}>")
+    if root.tag == "Law" and "일치하는 판례가 없습니다" in (root.text or ""):
+        raise NoResultError(prec_id, root.text.strip())
+    if root.tag != "PrecService" or root.findtext("판례정보일련번호") != prec_id:
+        raise RuntimeError(f"Invalid precedent detail for ID {prec_id}")
 
-    cache.put_detail(prec_id, raw)
+    if cached is None:
+        cache.put_detail(prec_id, raw)
     return raw

@@ -3,6 +3,7 @@
 import html
 import re
 import unicodedata
+from datetime import date
 from xml.etree import ElementTree
 
 import yaml
@@ -327,9 +328,13 @@ def precedent_to_markdown(parsed: dict) -> str:
         "첨부파일": [],
     }
     if judgment_date is not None:
-        fm["선고일자"] = judgment_date
+        # Match the unquoted ISO date emitted by the full compiler.
+        try:
+            fm["선고일자"] = date.fromisoformat(judgment_date)
+        except ValueError:
+            fm["선고일자"] = judgment_date
 
-    yaml_str = yaml.dump(fm, allow_unicode=True, default_flow_style=False, sort_keys=False)
+    yaml_str = yaml.dump(fm, allow_unicode=True, default_flow_style=False, sort_keys=False, width=float("inf"))
 
     title = case_name or case_no or serial
     body_parts = [f"# {title}", ""]

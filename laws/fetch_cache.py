@@ -45,7 +45,7 @@ def fetch_all_msts() -> list[dict]:
     page = 1
 
     while True:
-        result = search_laws(query="", page=page, display=100)
+        result = search_laws(query="", page=page, display=100, include_pending=True)
         all_laws.extend(result["laws"])
         total = result["totalCnt"]
         logger.info(f"Search page {page}: {len(all_laws)}/{total}")

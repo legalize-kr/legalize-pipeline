@@ -3,36 +3,33 @@
 import argparse
 import logging
 import os
+import subprocess
 from datetime import datetime, timedelta
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
-from core.github_actions import report_partial_fetch
+from core.github_actions import report_rebuild_review, report_revision_coverage
+from core.inventory import initial_history_only
+from core.quota_budget import ensure_headroom
 
 from . import cache, deferred_revisions
-from .config import CONCURRENT_WORKERS, ORDINANCE_REPO
+from .config import CONCURRENT_WORKERS, ORDINANCE_REPO, STORAGE_TYPES
 from .converter import parse_ordinance_xml
 from .fetch_cache import fetch_all_current, fetch_details, fetch_history_for_entries
-from .import_ordinances import import_from_cache
 from .git_engine import committed_metadata as _committed_metadata
+from .import_ordinances import _frontmatter_from_markdown, import_from_cache, revision_key
 
 logger = logging.getLogger(__name__)
+SERIAL = "자치법규일련번호"
+IDENTITY = "자치법규ID"
+# The daily ordinance workflow was introduced in fd11ba2.
+DAILY_START = "20260505"
 
 
 def _date_range(days: int) -> str:
-    today = datetime.now()
+    today = datetime.now(ZoneInfo("Asia/Seoul"))
     since = today - timedelta(days=days)
     return f"{since:%Y%m%d}~{today:%Y%m%d}"
-
-
-def _current_serials(entries: list[dict], limit: int | None = None) -> list[str]:
-    serials = []
-    seen = set()
-    for entry in entries:
-        serial = str(entry.get("자치법규일련번호", "")) or str(entry.get("자치법규ID", ""))
-        if serial and serial not in seen:
-            seen.add(serial)
-            serials.append(serial)
-    return serials[:limit] if limit is not None else serials
 
 
 def _compact_date(value: str) -> str:
@@ -48,21 +45,130 @@ def _within_date_range(entry: dict, date_range: str) -> bool:
     return bool(value) and start <= value <= end
 
 
-def _import_serials(entries: list[dict], repo: Path, date_range: str, *, commit: bool) -> list[str]:
-    current_serials = _current_serials(entries)
-    if not commit:
-        return current_serials
-
-    committed_serials, committed_identities = _committed_metadata(repo)
-    serials = []
-    for entry in entries:
-        serial = str(entry.get("자치법규일련번호", "")) or str(entry.get("자치법규ID", ""))
-        identity = str(entry.get("자치법규ID", ""))
-        if not serial or serial in committed_serials or serial in serials:
+def _published_text_review(repo: Path, listed: dict[str, dict]) -> tuple[int, set[str]]:
+    """Find text restored under an already published serial without rewriting its commit."""
+    hits = subprocess.run(
+        ["git", "grep", "--cached", "-lzE", "^본문출처: .?parsing-failed", "--", "*/본문.md"],
+        cwd=repo, capture_output=True, text=True,
+    )
+    if hits.returncode not in (0, 1):
+        hits.check_returncode()
+    empty = 0
+    recovered = set()
+    for path in hits.stdout.split("\0"):
+        if not path:
             continue
-        if identity not in committed_identities or _within_date_range(entry, date_range):
-            serials.append(serial)
-    return serials
+        metadata = _frontmatter_from_markdown(repo / path)
+        if metadata.get("본문출처") != "parsing-failed":
+            continue
+        empty += 1
+        serial = str(metadata.get(SERIAL, ""))
+        row = listed.get(serial)
+        if not row or row[IDENTITY] != str(metadata.get(IDENTITY, "")):
+            continue
+        raw = cache.get_detail(serial, historical=True)
+        if raw and cache.matches_detail(raw, row[IDENTITY], serial, row, require_text=True):
+            recovered.add(serial)
+    return empty, recovered
+
+
+def _daily_inventory(
+    workers: int, date_range: str, committed: set[str], latest: dict[str, tuple[str, int]],
+    published: dict[str, tuple[str, str]], repo: Path,
+) -> tuple[dict[str, dict], set[str], dict[str, int]]:
+    # A repeal, a future version or an omnibus amendment may have no current row.
+    options = dict(display=500, list_workers=workers, check_quota=True, require_complete=True)
+    ensure_headroom(expected_requests=1, corpus="ordinances")
+    current = fetch_all_current(None, history=False, **options)
+    current_ids = {row[IDENTITY] for row in current}
+    ensure_headroom(expected_requests=1, corpus="ordinances")
+    history = fetch_all_current(None, history=True, **options)
+    listed = {}
+    for rows in (history, current):
+        for row in rows:
+            serial = row[SERIAL]
+            previous = listed.setdefault(serial, row)
+            if previous != row:
+                # The source can switch this flag between the two list requests.
+                fields = (previous.keys() | row.keys()) - {"참조데이터구분"}
+                if any(previous.get(key) != row.get(key) for key in fields):
+                    raise RuntimeError(f"Conflicting ordinance inventory rows for MST={serial}")
+
+    recent = {s for s, row in listed.items() if _within_date_range(row, date_range)}
+    daily_ids = {row[IDENTITY] for s, row in listed.items() if s in recent or row["공포일자"] >= DAILY_START}
+    new_ids = (current_ids | daily_ids) - latest.keys()
+    # Keep legacy archive work separate. A late filing for an unseen ID must
+    # still trigger its complete history even after the date window closes.
+    history_only = {
+        s for s, row in listed.items()
+        if s not in committed and row[IDENTITY] not in new_ids and row["공포일자"] < DAILY_START
+    }
+    initial = initial_history_only(cache.CACHE_DIR / "initial_history_only.json", history_only)
+    new_ids.update(listed[s][IDENTITY] for s in history_only - initial if listed[s][IDENTITY] not in latest)
+
+    changed = set()
+    for serial, (owner, date) in published.items():
+        if serial not in listed:
+            continue
+        row = listed[serial]
+        version = revision_key(row)
+        # Legacy compiler commits clamp dates before the Git epoch.
+        clamped = date == "1970-01-01" and version[0] < date
+        if owner != row[IDENTITY] or (date != version[0] and not clamped):
+            changed.add(serial)
+            if owner == row[IDENTITY]:
+                latest[owner] = max(latest[owner], version)
+
+    required = set(listed)
+    corrections = set()
+    backfills = set()
+    older = archived = unsupported = 0
+    for serial, row in listed.items():
+        identity = row[IDENTITY]
+        if row.get("자치법규종류") and row["자치법규종류"] not in STORAGE_TYPES:
+            unsupported += 1
+        elif serial in committed or identity in new_ids:
+            continue
+        elif identity not in latest:
+            archived += 1
+        else:
+            previous = latest[identity]
+            version = revision_key(row)
+            # A disappeared same-day predecessor can mean a source correction.
+            if version > previous and version[0] == previous[0] and str(previous[1]) not in listed:
+                corrections.add(serial)
+            elif version > previous or serial in recent:
+                continue
+            else:
+                older += 1
+                if serial not in initial:
+                    backfills.add(serial)
+        required.remove(serial)
+
+    listed_count = len(listed)
+    current_review = {row[SERIAL] for row in current if row.get("자치법규종류") != "기타"} - required
+    empty, recovered_text = _published_text_review(repo, listed)
+    review_count = report_rebuild_review("Ordinance", {
+        "Current": current_review,
+        "Same-day replacements": corrections,
+        "Earlier revisions since daily updates began or filed late": backfills,
+        "Published revisions with a changed ID or promulgation date": changed,
+        "Published without text, articles or addenda now available": recovered_text,
+    })
+    for serial, row in deferred_revisions.load_entries().items():
+        if serial not in committed:
+            required.add(serial)
+            listed.setdefault(serial, row)
+    coverage = {
+        "listed": listed_count, "recent": len(recent), "required": len(required),
+        "unsupported": unsupported, "older": older, "archived": archived,
+        "replacements": len(corrections), "current_review": len(current_review),
+        "review": review_count, "source_changes": len(changed),
+        "published_without_text": empty, "recovered_text": len(recovered_text),
+    }
+    selected = {s: row for s, row in listed.items() if s in required and s not in committed}
+    logger.info("Ordinance inventory: %s, selected=%s", coverage, len(selected))
+    return selected, required, coverage
 
 
 def _deferred_serials(serials: list[str]) -> set[str]:
@@ -111,27 +217,32 @@ def run(
     days: int = 14,
 ) -> dict[str, int]:
     date_range = _date_range(days)
-    logger.info("searching ordinances in date range %s", date_range)
-    current_entries = fetch_all_current(types, org=org, sborg=sborg, max_entries=limit, date_range=date_range)
-    entries = fetch_history_for_entries(current_entries, types) if current_entries else []
-    if not entries:
-        entries = current_entries
-    pending = []
-    if commit and limit is None and not (types or org or sborg):
-        committed_serials, _ = _committed_metadata(repo)
-        selected = set(_current_serials(entries))
-        pending = [entry for serial, entry in deferred_revisions.load_entries().items()
-                   if serial not in committed_serials]
-        entries = entries + [entry for entry in pending if entry["자치법규일련번호"] not in selected]
-    import_serials = _import_serials(entries, repo, date_range, commit=commit)
-    import_serials.extend(serial for serial in _current_serials(pending) if serial not in import_serials)
-    import_serial_set = set(import_serials)
-    fetch_entries = [
-        entry
-        for entry in entries
-        if (str(entry.get("자치법규일련번호", "")) or str(entry.get("자치법규ID", ""))) in import_serial_set
-    ]
-    fetch_counter = fetch_details(fetch_entries, workers=workers, refresh_cached=commit)
+    daily = commit and limit is None and not (types or org or sborg)
+    if daily:
+        shallow = subprocess.check_output(["git", "rev-parse", "--is-shallow-repository"], cwd=repo, text=True)
+        if shallow.strip() != "false":
+            raise RuntimeError("Full published ordinance history required")
+        if subprocess.check_output(["git", "status", "--porcelain"], cwd=repo):
+            raise RuntimeError("Ordinance update requires a clean worktree")
+    published = {}
+    committed, latest = _committed_metadata(repo, by_serial=published if daily else None) if commit else (set(), {})
+    coverage = {}
+    if daily:
+        selected, required, coverage = _daily_inventory(workers, date_range, committed, latest, published, repo)
+        ensure_headroom(expected_requests=len(selected), corpus="ordinances")
+    else:
+        current = fetch_all_current(types, org=org, sborg=sborg, max_entries=limit, date_range=date_range)
+        history = fetch_history_for_entries(current, types) if current else []
+        selected = {}
+        for row in history + current:
+            serial = row.get(SERIAL) or row.get(IDENTITY)
+            if serial and serial not in committed and (
+                row.get(IDENTITY) not in latest or _within_date_range(row, date_range)
+            ):
+                selected.setdefault(serial, row)
+        required = set(selected)
+    import_serials = list(selected)
+    fetch_counter = fetch_details(list(selected.values()), workers=workers, refresh_cached=commit)
     cached, fetched, fetch_errors = fetch_counter.snapshot()
     deferred = _deferred_serials(import_serials) if commit and not fetch_errors else set()
     import_stats = import_from_cache(
@@ -139,23 +250,30 @@ def run(
         limit=None,
         commit=commit,
         serials=[serial for serial in import_serials if serial not in deferred] if not fetch_errors else [],
-        skip_dedup=False,
+        skip_dedup=daily,
     )
     stats = {
         "cached": cached,
         "fetched": fetched,
         "fetch_errors": fetch_errors,
         "deferred": len(deferred),
+        **coverage,
         **import_stats,
     }
     if commit:
         committed_serials, _ = _committed_metadata(repo)
-        unavailable = {serial for serial in import_serial_set & cache.load_no_result_serials()
+        unavailable = {serial for serial in selected.keys() & cache.load_no_result_serials()
                        if cache.get_detail(serial, historical=True) is None}
-        missing = import_serial_set - committed_serials - unavailable - deferred
+        missing = required - committed_serials - unavailable - deferred
         stats["missing"] = len(missing)
+        if daily:
+            stats["covered"] = len(required & committed_serials)
+            stats["unavailable"] = len(unavailable)
+            if unavailable:
+                logger.warning("Unavailable ordinance detail, will retry: %s", ", ".join(sorted(unavailable)))
+            report_revision_coverage("Ordinance revision", stats)
         if missing:
-            logger.error("Selected ordinance revisions are missing from HEAD: %s", ", ".join(sorted(missing)))
+            logger.error("Required ordinance revisions are missing from HEAD: %s", ", ".join(sorted(missing)))
     logger.info("ordinance update done: %s", stats)
     return stats
 
@@ -169,7 +287,7 @@ def main() -> None:
     parser.add_argument("--type", dest="types", action="append", help="자치법규종류. Repeatable.")
     parser.add_argument("--org", default="", help="Optional law.go.kr 광역 org code")
     parser.add_argument("--sborg", default="", help="Optional law.go.kr 기초 sborg code")
-    parser.add_argument("--days", type=int, default=14, help="Look back this many days for daily updates")
+    parser.add_argument("--days", type=int, default=14, help="Lookback for recent historical filings and scoped probes")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     stats = run(
@@ -182,7 +300,6 @@ def main() -> None:
         sborg=args.sborg,
         days=args.days,
     )
-    report_partial_fetch("Ordinances", stats)
     if stats["errors"] or stats["fetch_errors"] or stats.get("missing", 0):
         raise SystemExit(f"Ordinance update failed: errors={stats['errors']}, missing={stats.get('missing', 0)}, fetch_errors={stats['fetch_errors']}")
 

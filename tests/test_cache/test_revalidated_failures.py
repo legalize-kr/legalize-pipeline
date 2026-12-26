@@ -51,7 +51,8 @@ def test_only_revalidated_malformed_xml_remains_quarantined(monkeypatch):
         serial = record.get("mst", record["id"])
         error = RuntimeError(record["error"])
         monkeypatch.setattr(ordinances, "get_ordinance_detail", Mock(side_effect=error))
-        ordinances._fetch_detail_task(record["id"], serial, counter, Mock())
+        entry = {"자치법규ID": record["id"], "자치법규일련번호": serial}
+        ordinances._fetch_detail_task(entry, counter, Mock())
         if record["error_type"] == "RuntimeError":
             assert serial not in allowlist.load_allowlist()
         assert allowlist.accepted_entry(serial, error, today=date(2027, 1, 31)) is None

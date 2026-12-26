@@ -19,6 +19,7 @@ from .config import (
 )
 from .history_allowlist import load_allowlist as load_empty_history_allowlist
 from core.http import make_request
+from core.quota_budget import ensure_headroom, record_requests
 from core.throttle import Throttle
 
 logger = logging.getLogger(__name__)
@@ -108,6 +109,7 @@ def search_laws(
     law_type: str = "",
     date_from: str = "",
     date_to: str = "",
+    include_pending: bool = False,
 ) -> dict:
     """Search laws via the search API.
 
@@ -123,6 +125,8 @@ def search_laws(
     }
     if law_type:
         params["knd"] = law_type
+    if include_pending:
+        params["nw"] = "1"
     if date_from and date_to:
         params["ancYd"] = f"{date_from}~{date_to}"
 
@@ -318,6 +322,13 @@ def _merge_history_entries(cached: list[dict], fetched: list[dict]) -> list[dict
     )
 
 
+def retain_history_entry(entry: dict) -> None:
+    """Keep a verified daily issuance in the same append-only history as title searches."""
+    name = entry["법령명한글"]
+    row = {k: v for k, v in entry.items() if k != "현행연혁코드"}
+    cache.put_history(name, _merge_history_entries(cache.get_history(name) or [], [row]))
+
+
 def _history_query_candidates(law_name: str) -> list[str]:
     """Return bounded fallback queries for upstream full-name search failures."""
 
@@ -334,6 +345,66 @@ def _history_query_candidates(law_name: str) -> list[str]:
         candidates.append(law_name[-20:])
 
     return list(dict.fromkeys(candidate for candidate in candidates if candidate))
+
+
+def _history_rows(rows: list[str]):
+    for row in rows:
+        mst = re.search(r"MST=(\d+)", row)
+        if not mst:
+            continue
+        tds = re.findall(r"<td[^>]*>(.*?)</td>", row, re.DOTALL)
+        if len(tds) < 8:
+            continue
+        cells = [unescape(re.sub(r"<[^>]+>", "", td)).strip() for td in tds]
+        yield cells, {
+            "법령일련번호": mst[1],
+            "법령명한글": cells[1],
+            "제개정구분명": cells[3],
+            "법령구분": cells[4],
+            "공포번호": cells[5].replace("제 ", "").replace("호", "").strip(),
+            "공포일자": _parse_dot_date(cells[6]),
+            "시행일자": _parse_dot_date(cells[7]),
+        }
+
+
+def fetch_history_inventory(*, display: int = 500) -> dict[str, dict]:
+    """Read lsHistory independently of current names, including standalone repeals."""
+    inventory = {}
+    page = 1
+    total = None
+    ensure_headroom(expected_requests=1, corpus="laws")
+    while True:
+        resp = _request(f"{LAW_API_BASE}/lawSearch.do", {
+            "target": "lsHistory", "query": "", "type": "HTML",
+            "display": str(display), "page": str(page),
+        })
+        record_requests(1, corpus="laws")
+        _raise_if_html_api_error(resp.text, f"law history page {page}")
+        count = re.search(r"총\s*<strong>([0-9]+)</strong>", resp.text)
+        if not count or not int(count[1]):
+            raise RuntimeError(f"Missing law history total on page {page}")
+        if total is None:
+            total = int(count[1])
+            ensure_headroom(expected_requests=(total - 1) // display, corpus="laws")
+        offset = (page - 1) * display
+        rows = list(_history_rows(re.findall(r"<tr[^>]*>(.*?)</tr>", resp.text, re.DOTALL)))
+        if int(count[1]) != total or len(rows) != min(display, total - offset):
+            raise RuntimeError(f"Incomplete law history on page {page}")
+        for index, (cells, entry) in enumerate(rows, offset + 1):
+            if (len(cells) != 9 or cells[0] != str(index) or not entry["법령명한글"]
+                    or not re.fullmatch(r"[0-9]{8}", entry["공포일자"])
+                    or cells[8] not in ("현행", "시행예정", "연혁")):
+                raise RuntimeError(f"Invalid law history row {index}")
+            serial = entry["법령일련번호"]
+            previous = inventory.get(serial)
+            # A single promulgation can have several effective dates.
+            if previous and any(previous[k] != v for k, v in entry.items() if k != "시행일자"):
+                raise RuntimeError(f"Conflicting law history rows for MST={serial}")
+            if not previous or cells[8] != "연혁":
+                inventory[serial] = {**entry, "현행연혁코드": cells[8]}
+        if page * display >= total:
+            return inventory
+        page += 1
 
 
 def _fetch_history_query(query: str, normalized_law_name: str) -> tuple[list[dict], set[str]]:
@@ -353,27 +424,12 @@ def _fetch_history_query(query: str, normalized_law_name: str) -> tuple[list[dic
         _raise_if_html_api_error(resp.text, f"law history query={query!r}")
 
         rows = re.findall(r"<tr[^>]*>(.*?)</tr>", resp.text, re.DOTALL)
-        for row in rows:
-            mst_match = re.search(r"MST=(\d+)", row)
-            if not mst_match:
-                continue
-            tds = re.findall(r"<td[^>]*>(.*?)</td>", row, re.DOTALL)
-            if len(tds) < 8:
-                continue
-            clean = [unescape(re.sub(r"<[^>]+>", "", td)).strip() for td in tds]
-            name = clean[1]
+        for _, entry in _history_rows(rows):
+            name = entry["법령명한글"]
             candidate_names.add(name)
             if normalize_history_law_name(name) != normalized_law_name:
                 continue
-            entries.append({
-                "법령일련번호": mst_match.group(1),
-                "법령명한글": name,
-                "제개정구분명": clean[3],
-                "법령구분": clean[4],
-                "공포번호": clean[5].replace("제 ", "").replace("호", "").strip(),
-                "공포일자": _parse_dot_date(clean[6]),
-                "시행일자": _parse_dot_date(clean[7]),
-            })
+            entries.append(entry)
 
         if len(rows) < 10:
             break

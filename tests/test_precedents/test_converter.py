@@ -291,6 +291,13 @@ def test_precedent_to_markdown_has_valid_frontmatter():
     assert fm["첨부파일"] == []
 
 
+def test_long_case_name_stays_on_one_line_like_the_full_compiler():
+    data = conv.parse_precedent_xml(VALID_XML)
+    data["사건명"] = "손해배상 청구 사건 " * 12
+    header = conv.precedent_to_markdown(data).split("\n---\n")[0]
+    assert f"사건명: {data['사건명'].strip()}" in header.splitlines()
+
+
 @pytest.mark.parametrize(
     ("raw_court_name", "expected_court_name"),
     [

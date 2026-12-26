@@ -24,6 +24,18 @@ def test_get_detail_miss():
     assert result is None
 
 
+def test_corrected_detail_keeps_the_previous_xml_outside_the_import_list():
+    old = b"<PrecService>old</PrecService>"
+    new = b"<PrecService>new</PrecService>"
+    prec_cache.put_detail("618473", old)
+    prec_cache.put_detail("618473", new)
+    prec_cache.put_detail("618473", new)
+    assert prec_cache.list_cached_ids() == ["618473"]
+    assert prec_cache.get_detail("618473") == new
+    archive = prec_cache.PREC_CACHE_DIR / "superseded/618473"
+    assert [p.read_bytes() for p in archive.glob("*.xml")] == [old]
+
+
 def test_list_cached_ids(tmp_path: Path):
     prec_cache.put_detail("111111", b"<a/>")
     prec_cache.put_detail("222222", b"<b/>")

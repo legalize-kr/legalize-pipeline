@@ -18,6 +18,7 @@ env:
   LEGALIZE_CACHE_DIR: ${{ secrets.LEGALIZE_CACHE_DIR }}
   LEGALIZE_KR_REPO: ${{ github.workspace }}/LEGALIZE-KR-WORKSPACE-ROOT/legalize-kr
   PIPELINE_REPO: ${{ github.workspace }}/LEGALIZE-KR-WORKSPACE-ROOT/legalize-pipeline
+  LAW_API_DAILY_BUDGET: '300000'
 
 jobs:
   update:
@@ -67,7 +68,7 @@ jobs:
           LAW_OC: ${{ secrets.LAW_OC }}
         run: |
           . "$WORKSPACE_ROOT/.venv/bin/activate"
-          python -m laws.update --days 14 --backfill-missing-from-cache
+          python -m laws.update --days 14 --check-full-list --backfill-missing-from-cache
 
       - name: Validate
         working-directory: ${{ env.PIPELINE_REPO }}

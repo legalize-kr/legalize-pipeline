@@ -87,6 +87,20 @@ def test_fetch_all_current_filters_date_range(monkeypatch):
     ]
 
 
+@pytest.mark.parametrize("invalid", [
+    {"자치법규ID": ""}, {"자치법규일련번호": ""}, {"공포일자": ""}, {"자치법규종류": "unknown"},
+])
+def test_complete_inventory_checks_rows_before_filtering(monkeypatch, invalid):
+    row = {"자치법규ID": "12", "자치법규일련번호": "345", "공포일자": "20260101",
+           "자치법규종류": "조례", "제개정구분명": "일부개정"}
+    monkeypatch.setattr(fetch_cache, "record_requests", lambda *args, **kwargs: None)
+    monkeypatch.setattr(fetch_cache, "search_ordinances", lambda **kwargs: {
+        "page": 1, "totalCnt": 1, "ordinances": [row | invalid],
+    })
+    with pytest.raises(RuntimeError, match="Invalid ordinance inventory row"):
+        fetch_cache.fetch_all_current(history=True, require_complete=True)
+
+
 def test_fetch_history_for_entries_filters_same_identity(monkeypatch):
     calls = []
 
@@ -311,7 +325,8 @@ def test_missing_detail_entries_checks_serial_history_cache(monkeypatch):
 
     def fake_get(cache_key, **kwargs):
         calls.append((cache_key, kwargs))
-        return b"cached" if cache_key == "cached" else None
+        raw = "<row><자치법규ID>1</자치법규ID><자치법규일련번호>cached</자치법규일련번호></row>"
+        return raw.encode() if cache_key == "cached" else None
 
     monkeypatch.setattr(fetch_cache.cache, "get_detail", fake_get)
     monkeypatch.setattr(fetch_cache.cache, "load_no_result_serials", lambda: set())
@@ -338,6 +353,16 @@ def test_missing_detail_entries_skips_negative_cache(monkeypatch):
     assert fetch_cache.missing_detail_entries(entries) == [entries[1]]
 
     assert fetch_cache.missing_detail_entries(entries, retry_no_results=True) == entries
+
+
+def test_scheduled_rechecks_share_the_batch_with_fresh_work(monkeypatch):
+    entries = [{"자치법규ID": s, "자치법규일련번호": s} for s in ("1", "2", "3", "4")]
+    monkeypatch.setattr(fetch_cache.cache, "load_no_result_serials", lambda: {"3", "4"})
+    monkeypatch.setattr(fetch_cache, "scheduled_rechecks", lambda serials: {"3"})
+    monkeypatch.setattr(fetch_cache.cache, "get_detail", lambda *a, **kw: None)
+
+    queue = fetch_cache.missing_detail_entries(entries, rotate_no_results=True)
+    assert queue == [entries[0], entries[2], entries[1]]
 
 
 def test_main_exits_when_detail_fetch_has_errors(monkeypatch):
@@ -418,7 +443,8 @@ def test_current_refresh_budgets_pages_and_only_missing_details(monkeypatch):
     monkeypatch.setattr(fetch_cache, "search_ordinances", lambda **kwargs: {
         "totalCnt": 101, "ordinances": [entry] if kwargs["page"] == 1 else [],
     })
-    monkeypatch.setattr(fetch_cache.cache, "get_detail", lambda *args, **kwargs: b"cached")
+    raw = "<row><자치법규ID>1</자치법규ID><자치법규일련번호>1</자치법규일련번호></row>"
+    monkeypatch.setattr(fetch_cache.cache, "get_detail", lambda *args, **kwargs: raw.encode())
     monkeypatch.setattr(fetch_cache.cache, "load_no_result_serials", lambda: set())
     monkeypatch.setattr(fetch_cache, "fetch_details", lambda entries, **kwargs: Counter())
     fetch_cache.main()

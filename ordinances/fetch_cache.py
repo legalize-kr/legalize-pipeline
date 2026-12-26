@@ -10,7 +10,8 @@ from pathlib import Path
 import requests
 
 from core.counter import Counter
-from core.github_actions import report_unresolved_history
+from core.github_actions import report_revision_coverage, report_unresolved_history
+from core.inventory import scheduled_rechecks
 from core.quota_budget import ensure_headroom, record_requests
 
 from . import (
@@ -113,11 +114,17 @@ def fetch_all_current(
             or len(result["ordinances"]) != min(display, total - (page - 1) * display)
         ):
             raise RuntimeError(f"Incomplete ordinance inventory on page {page}")
-        entries.extend(
-            entry
-            for entry in result["ordinances"]
-            if entry.get("자치법규종류", "") in wanted and _within_date_range(entry, "공포일자", date_range)
-        )
+        for entry in result["ordinances"]:
+            if require_complete and (
+                not entry.get("자치법규ID", "").isdecimal()
+                or not entry.get("자치법규일련번호", "").isdecimal()
+                or not entry.get("공포일자")
+                or "제개정구분명" not in entry
+                or entry.get("자치법규종류") not in API_TYPES
+            ):
+                raise RuntimeError(f"Invalid ordinance inventory row on page {page}")
+            if entry.get("자치법규종류", "") in wanted and _within_date_range(entry, "공포일자", date_range):
+                entries.append(entry)
         logger.info(
             "ordin types=%s org=%s sborg=%s page=%s: %s/%s",
             ",".join(sorted(wanted)),
@@ -207,34 +214,53 @@ def fetch_history_for_entries(
     return history_entries
 
 
+def _needs_text_retry(entry: dict, raw: bytes) -> bool:
+    kind = entry.get("제개정구분명")
+    return bool(kind and "폐지" not in kind and not cache.matches_detail(
+        raw, entry["자치법규ID"], entry.get("자치법규일련번호", ""), entry, require_text=True,
+    ))
+
+
 def _fetch_detail_task(
-    ordinance_id: str,
-    ordinance_mst: str,
+    entry: dict,
     counter: Counter,
     quota: _QuotaBatch,
     refresh_cached: bool = False,
     retry_entry: dict | None = None,
-) -> None:
+    known_missing: bool = False,
+) -> str | None:
+    ordinance_id = str(entry["자치법규ID"])
+    ordinance_mst = str(entry.get("자치법규일련번호", ""))
     cache_key = str(ordinance_mst or ordinance_id)
     refresh = ordinance_mst in deferred_revisions.load_entries()
-    if not refresh and cache.get_detail(cache_key, historical=bool(ordinance_mst)) is not None:
-        if not refresh_cached:
-            counter.inc("cached")
-            return
+    cached = cache.get_detail(cache_key, historical=bool(ordinance_mst))
+    retry_text = False
+    if not refresh and cached is not None:
+        if not refresh_cached and cache.matches_detail(cached, ordinance_id, ordinance_mst, entry):
+            retry_text = _needs_text_retry(entry, cached)
+            if not retry_text:
+                counter.inc("cached")
+                return ordinance_mst
         refresh = True
     try:
-        get_ordinance_detail(
+        raw = get_ordinance_detail(
             ordinance_id,
             mst=ordinance_mst,
             **({"refresh": True} if refresh else {}),
             **({"retry_entry": retry_entry} if retry_entry else {}),
+            **({"publication_entry": entry} if "제개정구분명" in entry else {}),
             on_request_attempt=quota.record_attempt,
         )
+        if retry_text and not _needs_text_retry(entry, raw):
+            logger.warning("Recovered ordinance text for MST=%s. Check published history before rebuilding.", ordinance_mst)
+            counter.inc("recovered_text")
         checkpoint.mark_detail_processed(cache_key)
         counter.inc("fetched")
+        return ordinance_mst
     except NoResultError:
         if ordinance_mst and not refresh and not retry_entry:
-            cache.add_no_result_serial(ordinance_mst)
+            if not known_missing:
+                cache.add_no_result_serial(ordinance_mst)
             counter.inc("no_result")
             return
         logger.exception("No ordinance detail ID=%s", ordinance_id)
@@ -246,21 +272,23 @@ def _fetch_detail_task(
         if (
             isinstance(exc, requests.HTTPError)
             and ordinance_mst
+            and not refresh_cached
             and not refresh
             and not retry_entry
             and exc.response is not None
             and exc.response.status_code == 404
         ):
-            cache.add_no_result_serial(ordinance_mst)
+            if not known_missing:
+                cache.add_no_result_serial(ordinance_mst)
             counter.inc("no_result")
             return
-        entry = None if refresh or retry_entry else detail_failure_allowlist.accepted_entry(ordinance_mst, exc)
-        if entry is not None:
+        known = None if refresh_cached or refresh or retry_entry else detail_failure_allowlist.accepted_entry(ordinance_mst, exc)
+        if known is not None:
             logger.warning(
                 "Known upstream ordinance detail failure MST=%s: %s [%s]",
                 ordinance_mst,
                 exc,
-                entry["reason"],
+                known["reason"],
             )
             counter.inc("known_failures")
             return
@@ -286,12 +314,14 @@ def fetch_details(
         cache_key = ordinance_mst or ordinance_id
         if ordinance_id and cache_key and cache_key not in seen:
             seen.add(cache_key)
-            ids.append((ordinance_id, ordinance_mst, entry if ordinance_mst in unresolved else None))
+            ids.append(entry)
     if limit is not None:
         ids = ids[:limit]
 
     counter = Counter()
     quota = _QuotaBatch()
+    known_missing = cache.load_no_result_serials()
+    restored = set()
     completed = 0
     pool = ThreadPoolExecutor(max_workers=workers)
     source = iter(ids)
@@ -299,10 +329,13 @@ def fetch_details(
 
     def submit_next() -> bool:
         try:
-            ordinance_id, ordinance_mst, retry_entry = next(source)
+            entry = next(source)
         except StopIteration:
             return False
-        pending.add(pool.submit(_fetch_detail_task, ordinance_id, ordinance_mst, counter, quota, refresh_cached, retry_entry))
+        serial = entry.get("자치법규일련번호")
+        retry_entry = entry if serial in unresolved else None
+        pending.add(pool.submit(_fetch_detail_task, entry, counter, quota, refresh_cached,
+                                retry_entry, serial in known_missing))
         return True
 
     for _ in range(min(workers, len(ids))):
@@ -313,7 +346,9 @@ def fetch_details(
             for future in done:
                 pending.remove(future)
                 try:
-                    future.result()
+                    serial = future.result()
+                    if serial in known_missing:
+                        restored.add(serial)
                 except UpstreamXMLFailure as exc:
                     if source_failures is None:
                         logger.error("%s", exc)
@@ -333,12 +368,18 @@ def fetch_details(
         pool.shutdown()
     finally:
         quota.flush()
+    if restored:
+        cache.clear_no_result_serials(restored)
+        logger.info("Recovered %d previously unavailable ordinance details", len(restored))
     return counter
 
 
-def missing_detail_entries(entries: list[dict], *, retry_no_results: bool = False) -> list[dict]:
+def missing_detail_entries(entries: list[dict], *, retry_no_results: bool = False,
+                           rotate_no_results: bool = False) -> list[dict]:
     missing = []
     no_result_serials = cache.load_no_result_serials()
+    due = scheduled_rechecks(e.get("자치법규일련번호", "") for e in entries) if rotate_no_results else set()
+    retries = []
     unresolved = cache.load_unresolved()
     for entry in entries:
         ordinance_id = str(entry.get("자치법규ID", ""))
@@ -346,12 +387,17 @@ def missing_detail_entries(entries: list[dict], *, retry_no_results: bool = Fals
         cache_key = ordinance_mst or ordinance_id
         if ordinance_mst and detail_failure_allowlist.is_listed(ordinance_mst):
             continue
-        if ordinance_mst in no_result_serials and not retry_no_results and ordinance_mst not in unresolved:
+        cached = cache.get_detail(cache_key, historical=bool(ordinance_mst))
+        if not cached and ordinance_mst in no_result_serials and not retry_no_results and ordinance_mst not in unresolved:
+            if ordinance_mst in due:
+                retries.append(entry)
             continue
-        if ordinance_mst and cache.detail_path(ordinance_mst, historical=True).is_file():
-            continue
-        if cache_key and cache.get_detail(cache_key, historical=bool(ordinance_mst)) is None:
+        if cache_key and (not cached or not cache.matches_detail(cached, ordinance_id, ordinance_mst, entry)):
             missing.append(entry)
+        elif cached and ordinance_mst in due and _needs_text_retry(entry, cached):
+            retries.append(entry)
+    # Reserve the first slot for new work even when the batch limit is one.
+    missing[1:1] = retries
     return missing
 
 
@@ -404,7 +450,7 @@ def main() -> None:
         logger.info("ordinance history seed done: %s", seed_stats)
         if seed_stats["errors"]:
             raise SystemExit(f"ordinance history seed failed: errors={seed_stats['errors']}")
-    fetch_entries = missing_detail_entries(entries, retry_no_results=not args.history)
+    fetch_entries = missing_detail_entries(entries, retry_no_results=not args.history, rotate_no_results=full_history)
     missing_total = len(fetch_entries)
     unresolved = cache.load_unresolved() if full_history else {}
     had_unresolved = bool(unresolved)
@@ -425,6 +471,7 @@ def main() -> None:
     cached, fetched, errors = counter.snapshot()
     known = counter.snapshot_all().get("known_failures", 0)
     no_result = counter.snapshot_all().get("no_result", 0)
+    recovered_text = counter.snapshot_all().get("recovered_text", 0)
     if errors:
         recovery_entries = [e for e in missing_detail_entries(fetch_entries)
                             if e.get("자치법규일련번호") not in source_failures]
@@ -443,6 +490,7 @@ def main() -> None:
             errors = recovery_stats["errors"]
             known += recovery_stats.get("known_failures", 0)
             no_result += recovery_stats.get("no_result", 0)
+            recovered_text += recovery_stats.get("recovered_text", 0)
     if not errors and full_history and (source_failures or had_unresolved):
         if source_failures:
             if not args.skip_quota_check:
@@ -472,6 +520,8 @@ def main() -> None:
         len(unresolved),
         errors,
     )
+    if recovered_text:
+        report_revision_coverage("Ordinance cache", {"recovered_text": recovered_text})
     _exit_if_errors(errors)
     report_unresolved_history("Ordinances", len(unresolved))
 

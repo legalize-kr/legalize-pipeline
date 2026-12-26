@@ -88,10 +88,10 @@ def _request(
     def check_error(error: requests.RequestException) -> bool:
         nonlocal first_page
         response = error.response
-        if response is not None and response.status_code in non_retry_statuses:
+        if response is not None and (response.status_code == 404 or response.status_code in non_retry_statuses):
             if first_page:
                 raise RuntimeError(f"Changed upstream error for ordinance {serial}") from error
-            return True
+            return response.status_code in non_retry_statuses
         if response is not None and response.status_code == 200:
             if attempts == 1 and _invalid_cdata_page(response.content, serial):
                 first_page = response.content
@@ -178,7 +178,7 @@ def search_ordinances(
             )
     _require_no_api_error(root, f"ordin search page {page}")
     total = int(root.findtext("totalCnt", "0") or 0)
-    page_num = int(root.findtext("page", str(page)) or page)
+    page_num = int(root.findtext("page", "0") or 0)
     items = []
     for item in _list_items(root):
         items.append({child.tag: child.text or "" for child in item})
@@ -192,16 +192,20 @@ def get_ordinance_detail(
     refresh: bool = False,
     on_request_attempt: Callable[[], None] | None = None,
     retry_entry: dict | None = None,
+    publication_entry: dict | None = None,
 ) -> bytes:
     """Fetch and cache raw ordinance detail XML."""
     cache_key = str(mst or ordinance_id)
     historical = bool(mst)
     if not refresh:
         cached = cache.get_detail(cache_key, historical=historical)
-        if cached:
+        if cached and cache.matches_detail(cached, ordinance_id, mst, publication_entry):
             logger.debug("Cache hit: ordinance detail cache_key=%s", cache_key)
             return cached
-    raw = live_detail(ordinance_id, mst=mst, on_request_attempt=on_request_attempt)
+    raw = live_detail(ordinance_id, mst=mst, on_request_attempt=on_request_attempt,
+                      retry_not_found=publication_entry is not None)
+    if publication_entry and not cache.matches_detail(raw, ordinance_id, mst, publication_entry):
+        raise RuntimeError(f"Ordinance detail does not match the listed issuance for MST={mst}")
     if retry_entry:
         validate_recovery(retry_entry, raw)
     cache.put_detail(cache_key, raw, historical=historical)
@@ -210,6 +214,7 @@ def get_ordinance_detail(
 
 def live_detail(
     ordinance_id: str, *, mst: str = "", on_request_attempt: Callable[[], None] | None = None,
+    retry_not_found: bool = False,
 ) -> bytes:
     """Probe the live source without reading or writing detail caches."""
     params = {"target": "ordin", "type": "XML"}
@@ -222,7 +227,7 @@ def live_detail(
         params,
         on_attempt=on_request_attempt,
         timeout=DETAIL_REQUEST_TIMEOUT_SECONDS,
-        non_retry_statuses={404},
+        non_retry_statuses=() if retry_not_found else {404},
     )
     root = ElementTree.fromstring(resp.content)
     _require_no_api_error(root, f"ordin detail ID={ordinance_id}")

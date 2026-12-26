@@ -1,9 +1,10 @@
 """File-based cache for raw precedent detail API responses."""
 
+import hashlib
 import logging
 import threading
 
-from core.atomic_io import atomic_write_bytes
+from core.atomic_io import atomic_write_bytes, atomic_write_text
 
 from .config import PREC_CACHE_DIR
 
@@ -23,6 +24,13 @@ def get_detail(prec_id: str) -> bytes | None:
 def put_detail(prec_id: str, content: bytes) -> None:
     path = PREC_CACHE_DIR / f"{prec_id}.xml"
     path.parent.mkdir(parents=True, exist_ok=True)
+    if path.is_file():
+        old = path.read_bytes()
+        if old == content:
+            return
+        archive = PREC_CACHE_DIR / "superseded" / str(prec_id)
+        archive.mkdir(parents=True, exist_ok=True)
+        atomic_write_bytes(archive / f"{hashlib.sha256(old).hexdigest()}.xml", old)
     atomic_write_bytes(path, content)
 
 
@@ -57,3 +65,12 @@ def add_no_result_id(prec_id: str) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open("a", encoding="utf-8") as f:
             f.write(f"{prec_id}\n")
+
+
+def clear_no_result_ids(restored: set[str]) -> None:
+    """Retire verified recoveries without dropping other pending retries."""
+    path = _no_result_path()
+    with _no_result_lock:
+        if restored and path.is_file():
+            lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
+            atomic_write_text(path, "".join(line for line in lines if line.strip() not in restored))

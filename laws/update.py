@@ -15,10 +15,22 @@ import logging
 import re
 import subprocess
 from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 
 import yaml
 
-from .api_client import get_law_detail, get_law_history, search_laws
+from core.github_actions import report_rebuild_review, report_revision_coverage
+from core.inventory import initial_history_only
+
+from . import cache
+from .api_client import (
+    fetch_history_inventory,
+    get_law_detail,
+    get_law_history,
+    normalize_history_law_name,
+    retain_history_entry,
+    search_laws,
+)
 from .audit_history_vs_git import DEFAULT_RECENT_DAYS, audit as audit_history_vs_git
 from .checkpoint import get_last_update, get_processed_msts, mark_processed, set_last_update
 from .config import KR_DIR, LAW_API_KEY
@@ -35,6 +47,8 @@ from .git_engine import commit_law
 from .import_laws import RebuildRequired, build_commit_msg, require_monotonic_revision
 
 logger = logging.getLogger(__name__)
+# The daily law workflow was introduced in 6f4bea6.
+DAILY_START = "20260401"
 
 
 def _markdown_frontmatter(md_file) -> dict | None:
@@ -120,6 +134,7 @@ def _resolve_write_path_for_law(
     law_id: str,
     *,
     dry_run: bool = False,
+    paths_by_id: dict[str, str] | None = None,
 ) -> tuple[str, list[str]]:
     """Return write path and extra paths needed to commit path migration.
 
@@ -132,7 +147,8 @@ def _resolve_write_path_for_law(
     if not law_id:
         return get_law_path(law_name, law_type, law_id), []
 
-    existing_path = _find_existing_path_for_law_id(law_name, law_type, law_id)
+    existing_path = (paths_by_id.get(law_id) if paths_by_id is not None
+                     else _find_existing_path_for_law_id(law_name, law_type, law_id))
     current_path = _current_law_path(law_name, law_type, law_id)
     if not existing_path or existing_path == current_path:
         return current_path, []
@@ -210,18 +226,22 @@ def update(
     backfill_discovered_history: bool = True,
     backfill_missing_from_cache: bool = False,
     cache_backfill_recent_days: int = DEFAULT_RECENT_DAYS,
+    check_full_list: bool = False,
 ) -> int:
     """Query API for recently amended laws and import their latest versions."""
     if not LAW_API_KEY:
+        if check_full_list:
+            raise RuntimeError("Cannot verify law inventory without LAW_OC")
         logger.error("No API key (LAW_OC) configured. Cannot update.")
         return 0
 
     reset_path_registry()
 
     last = get_last_update()
-    fallback_since = (datetime.now() - timedelta(days=days)).strftime("%Y%m%d")
+    now = datetime.now(ZoneInfo("Asia/Seoul"))
+    fallback_since = (now - timedelta(days=days)).strftime("%Y%m%d")
     since = min(last.replace("-", ""), fallback_since) if last else fallback_since
-    today = datetime.now().strftime("%Y%m%d")
+    today = now.strftime("%Y%m%d")
 
     logger.info(f"Searching amendments from {since} to {today}")
 
@@ -252,13 +272,38 @@ def update(
             published = _committed_msts()
         return published
 
+    if check_full_list:
+        inventory = fetch_history_inventory()
+        recent = {s for s, r in inventory.items() if since <= r["공포일자"] <= today}
+        history_only = {
+            s for s, r in inventory.items()
+            if r["현행연혁코드"] == "연혁" and r["공포일자"] < min(since, DAILY_START)
+        } - committed_msts()
+        baseline = initial_history_only(cache.CACHE_DIR / "laws_initial_history_only.json", history_only, dry_run=dry_run)
+        archived = history_only & baseline
+        seen = {law["법령일련번호"] for law in all_laws}
+        if seen - inventory.keys():
+            raise RuntimeError(f"Current laws absent from lsHistory: {sorted(seen - inventory.keys())}")
+        # A title search can return much older spellings of a published law.
+        # Discover siblings only for unseen titles. The detail ID and Git
+        # version check below decide whether each issuance is safe to append.
+        titles = {s: normalize_history_law_name(r["법령명한글"]) for s, r in inventory.items()}
+        published_titles = {titles[s] for s in committed_msts() & inventory.keys()}
+        review = {s for s in archived if titles[s] in published_titles}
+        if backfill_discovered_history:
+            new_titles = {titles[s] for s in inventory.keys() - archived - committed_msts()} - published_titles
+            archived = {s for s in archived if titles[s] not in new_titles}
+        required = inventory.keys() - archived
+        all_laws = [inventory[s] for s in required - committed_msts()]
+        logger.info("Law inventory: listed=%d archived=%d selected=%d", len(inventory), len(archived), len(all_laws))
+
     # lsHistory augmentation: lawSearch.do omits 타법개정 MSTs (whose 제개정구분 is
     # empty on the server), so for each law surfaced by the search, refresh its
     # amendment history from lsHistory and pick up any sibling MSTs that fall in
     # the [since, today] window. When a newly surfaced law reveals older history
     # whose commit is absent, backfill those MSTs too; otherwise window-bounded
     # daily updates can permanently miss historical entries discovered late.
-    if augment_history:
+    if augment_history and not check_full_list:
         seen_msts = {law.get("법령일련번호", "") for law in all_laws}
         unique_names = {law.get("법령명한글", "") for law in all_laws if law.get("법령명한글")}
         added = 0
@@ -335,6 +380,20 @@ def update(
 
     logger.info(f"Found {len(all_laws)} results, {len(new_laws)} commit candidates")
 
+    paths_by_id = None
+    if check_full_list:
+        # Include cached recoveries. Scan the published paths once instead
+        # of reading the entire law tree twice per recovered law.
+        candidates = {law["법령일련번호"] for law in new_laws}
+        required.update(candidates)
+        archived.difference_update(candidates)
+        if candidates - committed_msts():
+            paths_by_id = {
+                identity: str(path.relative_to(KR_DIR.parent))
+                for path in KR_DIR.rglob("*.md")
+                if (identity := _markdown_law_id(path))
+            }
+
     committed = 0
     errors = 0
     for i, law in enumerate(new_laws, 1):
@@ -359,6 +418,12 @@ def update(
             detail = get_law_detail(mst)
             meta = detail["metadata"]
             law_type = meta.get("법령구분", "")
+            if check_full_list and mst in inventory:
+                listed = inventory[mst]
+                if (not meta.get("법령ID") or meta["공포일자"] != listed["공포일자"]
+                        or (meta.get("공포번호") and meta["공포번호"].lstrip("0") != listed["공포번호"].lstrip("0"))
+                        or normalize_history_law_name(meta["법령명한글"]) != normalize_history_law_name(listed["법령명한글"])):
+                    raise RuntimeError(f"Law detail does not match the listed issuance for MST={mst}")
 
             if law_type_filter and law_type_filter != law_type:
                 continue
@@ -369,14 +434,18 @@ def update(
             if not meta.get("공포번호"):
                 meta["공포번호"] = law.get("공포번호", "")
             if not dry_run and law_id:
-                existing = _find_existing_path_for_law_id(fetched_name, law_type, law_id)
+                existing = (paths_by_id.get(law_id) if paths_by_id is not None
+                            else _find_existing_path_for_law_id(fetched_name, law_type, law_id))
                 if existing:
                     require_monotonic_revision(existing, meta, mst)
+                if check_full_list and mst in inventory:
+                    retain_history_entry(inventory[mst])
             file_path, extra_commit_paths = _resolve_write_path_for_law(
                 fetched_name,
                 law_type,
                 law_id,
                 dry_run=dry_run,
+                paths_by_id=paths_by_id,
             )
             abs_path = KR_DIR.parent / file_path
 
@@ -403,6 +472,8 @@ def update(
                 extra_paths=extra_commit_paths,
             )
             if result:
+                if paths_by_id is not None and law_id:
+                    paths_by_id[law_id] = file_path
                 committed_msts().add(mst)
                 clear_failed(mst)
                 mark_processed(mst)
@@ -434,6 +505,17 @@ def update(
         if i % 50 == 0:
             logger.info(f"Progress: {i}/{len(new_laws)} (committed={committed}, errors={errors})")
 
+    if check_full_list and not dry_run and not law_type_filter:
+        published = _committed_msts()
+        missing = required - published
+        report_revision_coverage("Law revision", {
+            "listed": len(inventory), "recent": len(recent), "archived": len(archived),
+            "review": report_rebuild_review("Law", {"Archived revisions with a published title": review & archived}),
+            "required": len(required), "covered": len(required & published),
+            "committed": committed, "errors": errors, "missing": len(missing),
+        })
+        if missing or errors:
+            raise RuntimeError(f"Law update failed: errors={errors}, missing from HEAD={sorted(missing)}")
     if not dry_run:
         set_last_update(format_date(today))
 
@@ -443,6 +525,8 @@ def update(
 
 def main():
     parser = argparse.ArgumentParser(description="Incremental law updater")
+    parser.add_argument("--check-full-list", action="store_true",
+                        help="Include pending laws and late filings from the complete lsHistory inventory")
     parser.add_argument("--days", type=int, default=14, help="Look back N days (default: 14)")
     parser.add_argument("--law-type", help="Filter by 법령구분 (e.g., 법률)")
     parser.add_argument("--dry-run", action="store_true")
@@ -503,6 +587,7 @@ def main():
             backfill_discovered_history=not args.no_backfill_discovered_history,
             backfill_missing_from_cache=args.backfill_missing_from_cache,
             cache_backfill_recent_days=args.cache_backfill_recent_days,
+            check_full_list=args.check_full_list,
         )
     except RebuildRequired as exc:
         raise SystemExit(str(exc)) from exc

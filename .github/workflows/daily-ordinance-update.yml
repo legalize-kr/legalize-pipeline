@@ -23,6 +23,7 @@ env:
   LEGALIZE_CACHE_DIR: ${{ secrets.LEGALIZE_CACHE_DIR }}
   ORDINANCE_KR_REPO: ${{ github.workspace }}/LEGALIZE-KR-WORKSPACE-ROOT/ordinance-kr
   PIPELINE_REPO: ${{ github.workspace }}/LEGALIZE-KR-WORKSPACE-ROOT/legalize-pipeline
+  LAW_API_DAILY_BUDGET: '300000'
 
 jobs:
   update:
@@ -66,7 +67,7 @@ jobs:
           git config user.name "legalize-kr-bot"
           git config user.email "bot@legalize.kr"
 
-      - name: Run ordinances update
+      - name: Check current and historical ordinance inventories and import missing revisions
         working-directory: ${{ env.PIPELINE_REPO }}
         env:
           LAW_OC: ${{ secrets.LAW_OC }}

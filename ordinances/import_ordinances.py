@@ -53,15 +53,18 @@ def _revision_date(metadata: dict) -> str:
         return "1970-01-01"
 
 
-def _sort_key(entry: dict) -> tuple[str, int, str]:
-    metadata = entry["metadata"]
+def revision_key(metadata: dict) -> tuple[str, int]:
     date = _revision_date(metadata)
     serial = str(metadata.get("자치법규일련번호", ""))
     try:
         serial_key = int(serial)
     except ValueError:
         serial_key = 2**63 - 1
-    return date, serial_key, entry["rel_path"]
+    return date, serial_key
+
+
+def _sort_key(entry: dict) -> tuple[str, int, str]:
+    return *revision_key(entry["metadata"]), entry["rel_path"]
 
 
 def _remove_stale_path(repo_dir: Path, rel_path: str) -> bool:
@@ -137,6 +140,8 @@ def import_from_cache(
                 "ordinance_id": ordinance_id,
                 "identity": ordinance_id,
                 "metadata": detail["metadata"],
+                "has_text": any(a["조문내용"].strip() for a in detail["articles"])
+                or any(a["부칙내용"].strip() for a in detail["addenda"]),
                 "repeal": _is_repeal_revision(detail["metadata"]),
                 "repeal_source": source_fields_to_markdown(detail)
                 if _is_repeal_revision(detail["metadata"]) and detail["source_errors"] else "",
@@ -177,7 +182,7 @@ def import_from_cache(
     committed_serials, published_versions = committed_metadata(repo_dir) if commit else (set(), {})
     for entry in sorted(entries, key=_sort_key):
         try:
-            if not skip_dedup and entry["serial"] in committed_serials:
+            if entry["serial"] in committed_serials:
                 counters["skipped"] += 1
                 continue
             meta = entry["metadata"]
@@ -186,8 +191,8 @@ def import_from_cache(
             published = published_versions.get(entry["identity"])
             if commit and previous_path:
                 current = _frontmatter_from_markdown(repo_dir / previous_path)
-                published = _sort_key({"metadata": current, "rel_path": previous_path})[:2]
-            if published and published > _sort_key(entry)[:2]:
+                published = revision_key(current)
+            if published and published > revision_key(meta):
                 raise ValueError(
                     f"Older revision {entry['serial']} would replace a newer ordinance; "
                     "rebuild its history in an isolated repository before publication"
@@ -220,6 +225,9 @@ def import_from_cache(
             target.parent.mkdir(parents=True, exist_ok=True)
             atomic_write_text(target, entry["markdown"])
             counters["written"] += 1
+            if not entry["has_text"]:
+                counters["metadata_only"] = counters.get("metadata_only", 0) + 1
+                logger.warning("No article or addendum text in ordinance MST=%s", entry["serial"])
             if commit:
                 date = _revision_date(meta)
                 if commit_ordinance(

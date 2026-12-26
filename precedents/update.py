@@ -6,7 +6,7 @@ window for late-published older judgments, converts to Markdown, and
 commits each with 선고일자 as git date.
 
 Usage:
-    python -m precedents.update                  # Last 30 days
+    python -m precedents.update --check-full-list  # Include late listings
     python -m precedents.update --days 7         # Last 7 days
     python -m precedents.update --dry-run        # Report without writing
 """
@@ -19,6 +19,9 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from core.atomic_io import atomic_write_text
+from core.github_actions import report_revision_coverage
+from core.inventory import scheduled_rechecks
+from core.quota_budget import ensure_headroom, record_requests
 
 from . import cache
 from .api_client import NoResultError, get_precedent_detail, search_precedents
@@ -29,6 +32,7 @@ from .converter import (
     precedent_to_markdown,
     reset_path_registry,
 )
+from .fetch_cache import fetch_all_ids
 from .git_engine import commit_precedent
 
 logger = logging.getLogger(__name__)
@@ -63,7 +67,7 @@ def _iter_repo_serials(output_dir: Path) -> list[int]:
     """Return current repository 판례일련번호 values without scanning .cache."""
     try:
         result = subprocess.run(
-            ["git", "grep", "-h", "^판례일련번호:", "--", "*.md"],
+            ["git", "grep", "-h", "-n", "^판례일련번호:", "HEAD", "--", "*.md", ":(exclude)README.md"],
             cwd=output_dir,
             capture_output=True,
             text=True,
@@ -74,7 +78,10 @@ def _iter_repo_serials(output_dir: Path) -> list[int]:
 
     serials: list[int] = []
     if result is not None and result.returncode in (0, 1):
-        lines = result.stdout.splitlines()
+        # Both writers put the serial first in YAML. Ignore examples and quotations.
+        lines = [line[2:] for line in result.stdout.splitlines() if line.startswith("2:")]
+    elif (output_dir / ".git").exists():
+        raise RuntimeError("Could not read precedent serials from HEAD")
     else:
         lines = []
         for path in output_dir.rglob("*.md"):
@@ -195,6 +202,7 @@ def run(
     id_overlap: int = 0,
     id_probe_horizon: int = 0,
     refresh_recent: bool = False,
+    check_full_list: bool = False,
 ) -> dict:
     """Run incremental update. Returns stats dict."""
     reset_path_registry()
@@ -209,22 +217,39 @@ def run(
     )
     logger.info(f"Found {len(id_window)} precedent ID-window candidates")
 
-    candidates = _merge_candidates(recent, id_window)
-    if not candidates:
-        return {
-            "found": 0,
-            "date_found": 0,
-            "id_window_found": 0,
-            "committed": 0,
-            "errors": 0,
-            "no_result": 0,
-        }
-
-    # Known upstream no-result IDs (search lists them, detail cannot resolve).
     no_result_ids = cache.load_no_result_ids()
+    listed = set()
+    inventory = []
+    unavailable = set()
+    retry_ids = set()
+    if check_full_list:
+        listed = set(fetch_all_ids(display=500))
+        existing = {str(i) for i in _iter_repo_serials(output_dir)}
+        unpublished = listed - existing
+        cached = set(cache.list_cached_ids())
+        # A restored XML must take precedence over an earlier negative result.
+        unavailable = (unpublished & no_result_ids) - cached
+        if refresh_recent:
+            # Revisit older no-match responses over 31 days without polling
+            # the full negative cache on every daily run.
+            retry_ids = {
+                i for i in scheduled_rechecks(unpublished & no_result_ids)
+                if i not in cached or parse_precedent_xml(cache.get_detail(i)) is None
+            }
+            unavailable -= retry_ids
+        inventory = [{"판례일련번호": i, "_source": "inventory"} for i in unpublished - unavailable]
+        logger.info("Full precedent inventory: listed=%d unpublished=%d unavailable=%d",
+                    len(listed), len(unpublished), len(unavailable))
 
+    candidates = _merge_candidates(recent, id_window, inventory)
+    if check_full_list:
+        fresh = {item["판례일련번호"] for item in recent} if refresh_recent else set()
+        uncached = {item["판례일련번호"] for item in candidates} - existing - cached - no_result_ids
+        expected_requests = len(fresh | retry_ids | uncached)
+        ensure_headroom(expected_requests=expected_requests, corpus="precedents")
     # Step 2: fetch detail for each and write/commit (git detects zero-diff)
     committed = 0
+    restored = set()
     errors = 0
     no_result = 0
 
@@ -233,7 +258,11 @@ def run(
         source = str(prec_meta.get("_source", "date"))
         from_date_search = "date" in source.split(",")
 
-        if prec_id in no_result_ids:
+        refresh = (refresh_recent and from_date_search) or prec_id in retry_ids
+        # An ID probe may find an old XML snapshot of a decision corrected in Git.
+        if check_full_list and prec_id in existing and not refresh:
+            continue
+        if prec_id in no_result_ids and not refresh and cache.get_detail(prec_id) is None:
             no_result += 1
             continue
 
@@ -241,13 +270,15 @@ def run(
             # Fetch detail (cache-aware: skips if already cached)
             raw = get_precedent_detail(
                 prec_id,
-                refresh=refresh_recent and from_date_search,
+                refresh=refresh,
             )
 
             parsed = parse_precedent_xml(raw)
-            if parsed is None:
-                logger.debug(f"Skipping error response: {prec_id}")
-                continue
+            if parsed is None or parsed["판례정보일련번호"] != prec_id:
+                raise ValueError(f"Invalid precedent detail for ID {prec_id}")
+            unavailable.discard(prec_id)
+            if prec_id in no_result_ids:
+                restored.add(prec_id)
 
             path = get_precedent_path(parsed)
             path = _resolve_output_path(path, parsed, output_dir)
@@ -258,6 +289,13 @@ def run(
                 continue
 
             md = precedent_to_markdown(parsed)
+            if abs_path.is_file():
+                previous = abs_path.read_text(encoding="utf-8")
+                # Do not republish a decision for a legacy YAML quote alone.
+                header, separator, body = previous.partition("\n---\n")
+                header = re.sub(r"(?m)^선고일자: '(\d{4}-\d{2}-\d{2})'$", r"선고일자: \1", header)
+                if header + separator + body == md:
+                    continue
             abs_path.parent.mkdir(parents=True, exist_ok=True)
             atomic_write_text(abs_path, md)
 
@@ -266,12 +304,11 @@ def run(
                 committed += 1
 
         except NoResultError:
-            if from_date_search:
+            if prec_id in listed:
+                unavailable.add(prec_id)
+            if (from_date_search or prec_id in listed) and prec_id not in no_result_ids:
                 cache.add_no_result_id(prec_id)
                 no_result_ids.add(prec_id)
-                logger.debug(f"No-result prec_id {prec_id} recorded")
-            else:
-                logger.debug(f"No-result prec_id {prec_id} skipped for ID-window cache")
             no_result += 1
 
         except Exception as e:
@@ -292,17 +329,31 @@ def run(
         "errors": errors,
         "no_result": no_result,
     }
+    if check_full_list and expected_requests:
+        record_requests(expected_requests, corpus="precedents")
+    if restored and not dry_run:
+        cache.clear_no_result_ids(restored)
+    if check_full_list and not dry_run:
+        published = {str(i) for i in _iter_repo_serials(output_dir)}
+        missing = listed - published - unavailable
+        stats.update(listed=len(listed), covered=len(listed & published), restored=len(restored),
+                     unavailable=len(unavailable - published), retried=len(retry_ids - fresh), missing=len(missing))
+        report_revision_coverage("Precedent", stats)
+        if missing:
+            logger.error("Precedents missing from HEAD: %s", ", ".join(sorted(missing)))
     logger.info(f"Update done: {stats}")
     return stats
 
 
-if __name__ == "__main__":
+def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
     parser = argparse.ArgumentParser(description="Incremental precedent update")
     parser.add_argument("--days", type=int, default=180, help="Lookback days (default: 180)")
     parser.add_argument("--dry-run", action="store_true", help="Report without writing")
     parser.add_argument("--output-dir", type=Path, default=PRECEDENT_KR_DIR)
+    parser.add_argument("--check-full-list", action="store_true",
+                        help="Discover and verify listed decisions outside both incremental windows")
     parser.add_argument(
         "--id-overlap",
         type=int,
@@ -329,9 +380,16 @@ if __name__ == "__main__":
         id_overlap=args.id_overlap,
         id_probe_horizon=args.id_probe_horizon,
         refresh_recent=args.refresh_recent,
+        check_full_list=args.check_full_list,
     )
     print(
         f"found={stats['found']} date_found={stats['date_found']} "
         f"id_window_found={stats['id_window_found']} committed={stats['committed']} "
         f"no_result={stats['no_result']} errors={stats['errors']}"
     )
+    if stats["errors"] or stats.get("missing"):
+        raise SystemExit(f"Precedent update failed: errors={stats['errors']}, missing={stats.get('missing', 0)}")
+
+
+if __name__ == "__main__":
+    main()

@@ -16,7 +16,9 @@ import logging
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 
+from core.atomic_io import atomic_write_text
 from core.counter import Counter
+from core.quota_budget import ensure_headroom, record_requests
 
 from . import cache
 from .api_client import NoResultError, get_precedent_detail, search_precedents
@@ -33,25 +35,36 @@ def _exit_if_errors(errors: int) -> None:
         raise SystemExit(f"precedent detail fetch failed: errors={errors}")
 
 
-def fetch_all_ids() -> list[str]:
+def fetch_all_ids(*, display: int = 100) -> list[str]:
     """Page through search API to collect all 판례일련번호 values."""
     all_ids: list[str] = []
     seen: set[str] = set()
     page = 1
+    total = None
+    ensure_headroom(expected_requests=1, corpus="precedents")
 
     while True:
-        result = search_precedents(query="", page=page, display=100, sort="dasc")
-        total = result["totalCnt"]
+        result = search_precedents(query="", page=page, display=display, sort="dasc")
+        record_requests(1, corpus="precedents")
+        if total is None:
+            total = result["totalCnt"]
+            ensure_headroom(expected_requests=max(0, (total - 1) // display), corpus="precedents")
+        if (
+            not total or result["totalCnt"] != total or result["page"] != page
+            or len(result["precedents"]) != min(display, total - len(all_ids))
+        ):
+            raise RuntimeError(f"Incomplete precedent inventory on page {page}")
 
         for prec in result["precedents"]:
             prec_id = prec.get("판례일련번호", "")
-            if prec_id and prec_id not in seen:
-                seen.add(prec_id)
-                all_ids.append(prec_id)
+            if not prec_id.isdecimal() or prec_id in seen:
+                raise RuntimeError(f"Invalid or duplicate precedent ID on page {page}")
+            seen.add(prec_id)
+            all_ids.append(prec_id)
 
         logger.info(f"Search page {page}: {len(all_ids)}/{total}")
 
-        if page * 100 >= total or not result["precedents"]:
+        if len(all_ids) == total:
             break
         page += 1
 
@@ -62,7 +75,7 @@ def fetch_all_ids() -> list[str]:
         "total": len(all_ids),
         "ids": all_ids,
     }
-    _IDS_PATH.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    atomic_write_text(_IDS_PATH, json.dumps(data, ensure_ascii=False))
     logger.info(f"Saved {len(all_ids)} IDs to {_IDS_PATH}")
 
     return all_ids

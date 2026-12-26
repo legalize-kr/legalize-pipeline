@@ -48,7 +48,9 @@ def commit_ordinance_deletion(
     )
 
 
-def committed_metadata(repo: Path) -> tuple[set[str], dict[str, tuple[str, int]]]:
+def committed_metadata(
+    repo: Path, *, by_serial: dict[str, tuple[str, str]] | None = None,
+) -> tuple[set[str], dict[str, tuple[str, int]]]:
     if not (repo / ".git").exists():
         return set(), {}
     result = subprocess.run(
@@ -58,7 +60,11 @@ def committed_metadata(repo: Path) -> tuple[set[str], dict[str, tuple[str, int]]
         text=True,
     )
     if result.returncode != 0:
-        return set(), {}
+        # An initial import can start from an unborn branch.
+        head = subprocess.run(["git", "rev-parse", "--verify", "--quiet", "HEAD"], cwd=repo, capture_output=True)
+        if head.returncode == 1:
+            return set(), {}
+        raise RuntimeError(f"Could not read ordinance history: {result.stderr.strip()}")
     serial_prefix = "자치법규일련번호: "
     identity_prefix = "자치법규ID: "
     serials = set()
@@ -81,6 +87,8 @@ def committed_metadata(repo: Path) -> tuple[set[str], dict[str, tuple[str, int]]
                 break
         if serial:
             serials.add(serial)
+            if by_serial is not None:
+                by_serial.setdefault(serial, (identity, date))
         if identity:
             version = date, int(serial) if serial.isdecimal() else 2**63 - 1
             latest[identity] = max(latest.get(identity, version), version)

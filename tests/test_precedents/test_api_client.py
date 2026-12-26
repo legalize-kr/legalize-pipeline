@@ -63,6 +63,24 @@ def test_get_precedent_detail_from_cache(tmp_path: Path):
     assert len(responses_lib.calls) == 0
 
 
+@pytest.mark.parametrize("raw", [
+    b"<Law>temporarily unavailable</Law>",
+    "<PrecService><판례정보일련번호>12</판례정보일련번호></PrecService>".encode(),
+])
+@responses_lib.activate
+def test_unknown_or_mismatched_xml_is_not_a_confirmed_absence(raw):
+    responses_lib.add(responses_lib.GET, f"{LAW_API_BASE}/lawService.do", body=raw, status=200)
+    with pytest.raises(RuntimeError, match="Invalid precedent detail"):
+        prec_api.get_precedent_detail("123456")
+    assert prec_cache.get_detail("123456") is None
+
+
+def test_legacy_cached_no_result_is_not_a_valid_decision():
+    prec_cache.put_detail("123456", "<Law>일치하는 판례가 없습니다.</Law>".encode())
+    with pytest.raises(prec_api.NoResultError):
+        prec_api.get_precedent_detail("123456")
+
+
 @responses_lib.activate
 def test_get_precedent_detail_refresh_bypasses_cache(tmp_path: Path):
     cached = """<?xml version="1.0" encoding="UTF-8"?><PrecService><판례정보일련번호>123456</판례정보일련번호><사건명>old</사건명></PrecService>""".encode("utf-8")
