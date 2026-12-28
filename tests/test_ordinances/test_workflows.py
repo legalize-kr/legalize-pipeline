@@ -72,8 +72,8 @@ def test_daily_ordinance_update_still_updates_validates_and_pushes():
     validate = text.index("python -m ordinances.validate")
     push = text.index("git push")
     assert update < validate < push
-    assert '--limit "$LIMIT" --days 14 --commit' in text
-    assert '"$ORDINANCE_KR_REPO" --days 14 --commit' in text
+    assert '--limit "$LIMIT" --days 14 --commit\n' in text
+    assert '"$ORDINANCE_KR_REPO" --days 14 --commit --check-source' in text
     assert "git log origin/main..HEAD --oneline" in text
 
 

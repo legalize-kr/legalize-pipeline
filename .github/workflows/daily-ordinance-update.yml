@@ -77,7 +77,7 @@ jobs:
           if [ -n "$LIMIT" ]; then
             python -m ordinances.update --repo "$ORDINANCE_KR_REPO" --limit "$LIMIT" --days 14 --commit
           else
-            python -m ordinances.update --repo "$ORDINANCE_KR_REPO" --days 14 --commit
+            python -m ordinances.update --repo "$ORDINANCE_KR_REPO" --days 14 --commit --check-source
           fi
 
       - name: Validate Markdown after revision coverage passes

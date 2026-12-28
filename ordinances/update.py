@@ -12,7 +12,7 @@ from core.github_actions import report_rebuild_review, report_revision_coverage
 from core.inventory import initial_history_only
 from core.quota_budget import ensure_headroom
 
-from . import cache, deferred_revisions
+from . import cache, deferred_revisions, source_audit
 from .config import CONCURRENT_WORKERS, ORDINANCE_REPO, STORAGE_TYPES
 from .converter import parse_ordinance_xml
 from .fetch_cache import fetch_all_current, fetch_details, fetch_history_for_entries
@@ -94,7 +94,7 @@ def _report_text_recoveries(recovered: dict[str, tuple[str, int, int]]) -> None:
 
 def _daily_inventory(
     workers: int, date_range: str, committed: set[str], latest: dict[str, tuple[str, int]],
-    published: dict[str, tuple[str, str]], repo: Path,
+    published: dict[str, tuple[str, str]], repo: Path, *, check_source: bool = False,
 ) -> tuple[dict[str, dict], set[str], dict[str, int]]:
     # A repeal, a future version or an omnibus amendment may have no current row.
     options = dict(display=500, list_workers=workers, check_quota=True, require_complete=True)
@@ -175,7 +175,12 @@ def _daily_inventory(
         "Published revisions with a changed ID or promulgation date": changed,
         "Published without text, articles or addenda now available": recovered_text,
     })
-    for serial, row in deferred_revisions.load_entries().items():
+    deferred = deferred_revisions.load_entries()
+    audit = source_audit.audit(
+        current, listed, since=date_range.split("~")[0], workers=workers,
+        required=required, committed=committed, reserve=len((required | deferred.keys()) - committed),
+    ) if check_source else {}
+    for serial, row in deferred.items():
         if serial not in committed:
             required.add(serial)
             listed.setdefault(serial, row)
@@ -185,6 +190,7 @@ def _daily_inventory(
         "replacements": len(corrections), "current_review": len(current_review),
         "review": review_count, "source_changes": len(changed),
         "published_without_text": empty, "recovered_text": len(recovered_text),
+        **audit,
     }
     selected = {s: row for s, row in listed.items() if s in required and s not in committed}
     logger.info("Ordinance inventory: %s, selected=%s", coverage, len(selected))
@@ -235,9 +241,12 @@ def run(
     org: str = "",
     sborg: str = "",
     days: int = 14,
+    check_source: bool = False,
 ) -> dict[str, int]:
     date_range = _date_range(days)
     daily = commit and limit is None and not (types or org or sborg)
+    if check_source and not daily:
+        raise ValueError("Source checks require a full, unfiltered ordinance update with --commit")
     if daily:
         shallow = subprocess.check_output(["git", "rev-parse", "--is-shallow-repository"], cwd=repo, text=True)
         if shallow.strip() != "false":
@@ -248,7 +257,9 @@ def run(
     committed, latest = _committed_metadata(repo, by_serial=published if daily else None) if commit else (set(), {})
     coverage = {}
     if daily:
-        selected, required, coverage = _daily_inventory(workers, date_range, committed, latest, published, repo)
+        selected, required, coverage = _daily_inventory(
+            workers, date_range, committed, latest, published, repo, check_source=check_source,
+        )
         ensure_headroom(expected_requests=len(selected), corpus="ordinances")
     else:
         current = fetch_all_current(types, org=org, sborg=sborg, max_entries=limit, date_range=date_range)
@@ -304,6 +315,7 @@ def main() -> None:
     parser.add_argument("--limit", type=int)
     parser.add_argument("--workers", type=int, default=CONCURRENT_WORKERS)
     parser.add_argument("--commit", action="store_true")
+    parser.add_argument("--check-source", action="store_true", help="Compare live details with the full inventories")
     parser.add_argument("--type", dest="types", action="append", help="자치법규종류. Repeatable.")
     parser.add_argument("--org", default="", help="Optional law.go.kr 광역 org code")
     parser.add_argument("--sborg", default="", help="Optional law.go.kr 기초 sborg code")
@@ -319,6 +331,7 @@ def main() -> None:
         org=args.org,
         sborg=args.sborg,
         days=args.days,
+        check_source=args.check_source,
     )
     if stats["errors"] or stats["fetch_errors"] or stats.get("missing", 0):
         raise SystemExit(f"Ordinance update failed: errors={stats['errors']}, missing={stats.get('missing', 0)}, fetch_errors={stats['fetch_errors']}")
