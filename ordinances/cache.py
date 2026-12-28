@@ -16,6 +16,7 @@ from xml.etree import ElementTree
 from core.atomic_io import atomic_write_bytes, atomic_write_text
 
 from .config import ORDINANCE_CACHE_DIR
+from .converter import parse_ordinance_xml
 
 CACHE_DIR = Path(os.environ["LEGALIZE_ORDINANCE_CACHE_DIR"]) if os.environ.get("LEGALIZE_ORDINANCE_CACHE_DIR") else ORDINANCE_CACHE_DIR
 HISTORY_DIR = CACHE_DIR / "history"
@@ -57,6 +58,16 @@ def matches_detail(
         (not entry.get("공포일자") or day == entry["공포일자"])
         and (not entry.get("제개정구분명") or kind == entry["제개정구분명"])
     )
+
+
+def recovery_evidence(raw: bytes) -> tuple[str, int, int]:
+    """Fingerprint the exact XML reviewed and count nonempty articles and addenda."""
+    detail = parse_ordinance_xml(raw)
+    articles = sum(
+        1 for article in detail["articles"]
+        if article["조문여부"] != "전문" and article["조문내용"].strip()
+    )
+    return hashlib.sha256(raw).hexdigest(), articles, len(detail["addenda"])
 
 
 def get_detail(cache_key: str, *, historical: bool = False) -> bytes | None:

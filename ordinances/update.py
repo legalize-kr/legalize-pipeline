@@ -54,7 +54,7 @@ def _published_text_review(repo: Path, listed: dict[str, dict]) -> tuple[int, se
     if hits.returncode not in (0, 1):
         hits.check_returncode()
     empty = 0
-    recovered = set()
+    recovered = {}
     for path in hits.stdout.split("\0"):
         if not path:
             continue
@@ -68,8 +68,28 @@ def _published_text_review(repo: Path, listed: dict[str, dict]) -> tuple[int, se
             continue
         raw = cache.get_detail(serial, historical=True)
         if raw and cache.matches_detail(raw, row[IDENTITY], serial, row, require_text=True):
-            recovered.add(serial)
-    return empty, recovered
+            recovered[serial] = cache.recovery_evidence(raw)
+    _report_text_recoveries(recovered)
+    return empty, set(recovered)
+
+
+def _report_text_recoveries(recovered: dict[str, tuple[str, int, int]]) -> None:
+    if not recovered:
+        return
+    rows = []
+    for serial, (digest, articles, addenda) in sorted(recovered.items()):
+        logger.info(
+            "Ordinance text recovery candidate MST=%s xml_sha256=%s articles=%d addenda=%d",
+            serial, digest, articles, addenda,
+        )
+        rows.append(f"| {serial} | {digest} | {articles} | {addenda} |\n")
+    summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+    if summary_path:
+        with Path(summary_path).open("a", encoding="utf-8") as summary:
+            summary.write("### Ordinance text recovery candidates\n\n")
+            summary.write("| MST | Cached XML SHA-256 | Articles | Addenda |\n|---|---|---:|---:|\n")
+            summary.writelines(rows)
+            summary.write("\n")
 
 
 def _daily_inventory(

@@ -252,7 +252,11 @@ def _fetch_detail_task(
             on_request_attempt=quota.record_attempt,
         )
         if retry_text and not _needs_text_retry(entry, raw):
-            logger.warning("Recovered ordinance text for MST=%s. Check published history before rebuilding.", ordinance_mst)
+            logger.warning(
+                "Recovered ordinance text for MST=%s xml_sha256=%s articles=%d addenda=%d. "
+                "Check published history before rebuilding.",
+                ordinance_mst, *cache.recovery_evidence(raw),
+            )
             counter.inc("recovered_text")
         checkpoint.mark_detail_processed(cache_key)
         counter.inc("fetched")

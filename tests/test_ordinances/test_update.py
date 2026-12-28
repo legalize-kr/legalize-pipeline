@@ -1,5 +1,7 @@
 """Tests for ordinances/update.py."""
 
+import hashlib
+
 import pytest
 
 from ordinances import update
@@ -239,8 +241,24 @@ def test_first_inventory_covers_the_scheduled_period_and_reports_absent_text(tmp
     assert "parsing-failed" in next(repo.rglob("본문.md")).read_text()
 
 
-def test_recovered_ordinance_text_is_flagged_without_republishing_the_serial(tmp_path, monkeypatch):
+@pytest.mark.parametrize(("body", "articles", "addenda"), [
+    (None, 1, 0),
+    (
+        (
+            "<조문><조><조문여부>N</조문여부><조내용>제1장 총칙</조내용></조>"
+            "<조><조문여부>Y</조문여부><조문번호>000100</조문번호><조내용>제1조 본문</조내용></조>"
+            "<조><조문여부>Y</조문여부><조내용> </조내용></조></조문>"
+            "<부칙단위><부칙내용>공포한 날부터 시행한다.</부칙내용></부칙단위>"
+        ),
+        1, 1,
+    ),
+    ("<부칙><부칙내용>가</부칙내용><부칙내용> </부칙내용><부칙내용>나</부칙내용></부칙>", 0, 2),
+])
+def test_recovered_ordinance_text_is_flagged_without_republishing_the_serial(
+    tmp_path, monkeypatch, caplog, body, articles, addenda,
+):
     from types import SimpleNamespace
+
     from ordinances import api_client, cache, fetch_cache
     from tests.test_ordinances.test_converter import SAMPLE_XML
 
@@ -255,25 +273,51 @@ def test_recovered_ordinance_text_is_flagged_without_republishing_the_serial(tmp
     assert update.run(repo=repo, commit=True)["metadata_only"] == 1
     target = next(repo.rglob("본문.md"))
     before = target.read_bytes()
+    summary = tmp_path / "summary.md"
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
+    assert update.run(repo=repo, commit=True)["recovered_text"] == 0
+    previous = summary.read_text()
+    assert "Ordinance text recovery candidates" not in previous
     monkeypatch.setattr(fetch_cache, "scheduled_rechecks", lambda serials: set())
     assert fetch_cache.missing_detail_entries([row], rotate_no_results=True) == []
     monkeypatch.setattr(fetch_cache, "scheduled_rechecks", set)
     due = fetch_cache.missing_detail_entries([row], rotate_no_results=True)
     assert due == [row]
-    monkeypatch.setattr(api_client, "_request", lambda *a, **kw: SimpleNamespace(content=SAMPLE_XML.encode()))
+    raw = SAMPLE_XML.encode() if body is None else empty.replace(
+        "</자치법규>".encode(), (body + "</자치법규>").encode(),
+    )
+    digest = hashlib.sha256(raw).hexdigest()
+    evidence = f"MST=12345 xml_sha256={digest} articles={articles} addenda={addenda}"
+    monkeypatch.setattr(api_client, "_request", lambda *a, **kw: SimpleNamespace(content=raw))
     result = fetch_cache.fetch_details(due, workers=1)
     assert result.snapshot() == (0, 1, 0)
     assert result.snapshot_all()["recovered_text"] == 1
-    assert cache.get_detail("12345", historical=True) == cache.get_detail("2000111") == SAMPLE_XML.encode()
+    assert evidence in caplog.text
+    assert cache.get_detail("12345", historical=True) == cache.get_detail("2000111") == raw
     assert [p.read_bytes() for p in (cache.CACHE_DIR / "superseded/12345").glob("*.xml")] == [empty]
     assert fetch_cache.missing_detail_entries([row], rotate_no_results=True) == []
-    summary = tmp_path / "summary.md"
-    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
+    caplog.clear()
+    caplog.set_level("INFO", logger=update.__name__)
     stats = update.run(repo=repo, commit=True)
     assert stats["published_without_text"] == stats["review"] == stats["recovered_text"] == 1
-    assert "12345" in summary.read_text()
+    assert caplog.text.count(evidence) == 1
+    report = summary.read_text()
+    assert report.startswith(previous)
+    assert "Published without text, articles or addenda now available" in report
+    assert report.count(f"| 12345 | {digest} | {articles} | {addenda} |") == 1
+    assert hashlib.sha256(empty).hexdigest() not in report
     assert stats["committed"] == stats["missing"] == 0
     assert target.read_bytes() == before
+
+
+def test_recovery_evidence_is_logged_in_serial_order_without_actions(monkeypatch, caplog):
+    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
+    caplog.set_level("INFO", logger=update.__name__)
+    update._report_text_recoveries({"23456": ("b" * 64, 1, 2), "12345": ("a" * 64, 3, 0)})
+    assert caplog.messages == [
+        f"Ordinance text recovery candidate MST=12345 xml_sha256={'a' * 64} articles=3 addenda=0",
+        f"Ordinance text recovery candidate MST=23456 xml_sha256={'b' * 64} articles=1 addenda=2",
+    ]
 
 
 def test_late_older_revision_for_known_id_remains_visible_until_rebuilt(tmp_path, monkeypatch):
