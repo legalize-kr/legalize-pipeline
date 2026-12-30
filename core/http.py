@@ -60,7 +60,9 @@ def make_request(
             if attempt == max_retries:
                 raise
             wait = backoff_base * (2 ** attempt) + random.uniform(0, backoff_base)
-            logger.warning(f"Request failed: {e}. Retry {attempt + 1}/{max_retries} in {wait}s")
+            # HTTPError includes the request URL and its OC query parameter.
+            reason = f"HTTP {status}" if isinstance(e, requests.HTTPError) and status is not None else e
+            logger.warning(f"Request failed: {reason}. Retry {attempt + 1}/{max_retries} in {wait}s")
             time.sleep(wait)
 
     raise RuntimeError(f"Exceeded {max_retries} retries for {url}")

@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 import requests
+import responses
 
 from ordinances import api_client, cache, fetch_cache, source_audit, update
 from tests.test_ordinances.test_update import _prepare_update
@@ -131,6 +132,34 @@ def test_rotation_covers_all_published_versions_and_new_filings_but_not_the_init
     assert sorted(calls) == [("11", ""), ("11", "101"), ("12", "110"), ("13", "120")]
     assert stats["source_ids"] == 1 and stats["source_msts"] == 3
     assert stats["source_unlisted"] == stats["source_mismatches"] == stats["source_incomplete"] == 0
+
+
+@pytest.mark.parametrize("recovered", [True, False])
+@responses.activate
+def test_listed_mst_retries_404_and_counts_each_attempt(recovered, monkeypatch, caplog):
+    row = _row("21", "201", "123")
+    url = f"{api_client.LAW_API_BASE}/lawService.do"
+    responses.add(responses.GET, url, status=404)
+    if recovered:
+        responses.add(responses.GET, url, body=_xml(row))
+    attempts = []
+    monkeypatch.setattr(api_client, "MAX_RETRIES", 1)
+    monkeypatch.setattr(api_client, "BACKOFF_BASE_SECONDS", 0)
+    monkeypatch.setattr(api_client, "LAW_API_KEY", "audit-test-id")
+    monkeypatch.setattr(fetch_cache, "record_requests", lambda count, **kw: attempts.append(count))
+    monkeypatch.setattr(source_audit, "scheduled_rechecks", set)
+
+    stats = source_audit.audit([], {"201": row}, since="20261214", workers=1,
+                               required={"201"}, committed={"201"}, reserve=0)
+
+    assert sum(attempts) == len(responses.calls) == 2
+    assert all("MST=201" in call.request.url for call in responses.calls)
+    assert stats["source_msts"] == 1
+    assert stats["source_incomplete"] == int(not recovered)
+    assert stats["source_unlisted"] == stats["source_mismatches"] == 0
+    assert "audit-test-id" not in caplog.text
+    if not recovered:
+        assert "ID=21 MST=201 HTTPError status=404" in caplog.text
 
 
 def test_cross_repeal_checks_siblings_and_ignores_unknown_effective_year(monkeypatch):

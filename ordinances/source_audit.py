@@ -105,7 +105,9 @@ def audit(
         identity, mst = key
         label = f"ID={identity} MST={mst or '-'}"
         try:
-            raw = api_client.live_detail(identity, mst=mst, on_request_attempt=quota.record_attempt)
+            raw = api_client.live_detail(
+                identity, mst=mst, retry_not_found=bool(mst), on_request_attempt=quota.record_attempt,
+            )
             detail = parse_ordinance_xml(raw)["metadata"]
             serial = detail[SERIAL]
             if not serial.isdecimal():
@@ -126,7 +128,10 @@ def audit(
                 return "", "source_incomplete", f"{label} different_mst_sha256={hashlib.sha256(confirmed).hexdigest()}"
             return serial, "source_unlisted", f"{label} absent from current and historical inventories"
         except (requests.RequestException, ParseError, RuntimeError, ValueError) as exc:
-            return "", "source_incomplete", f"{label} {type(exc).__name__}"
+            message = f"{label} {type(exc).__name__}"
+            if isinstance(exc, requests.HTTPError) and exc.response is not None:
+                message += f" status={exc.response.status_code}"
+            return "", "source_incomplete", message
 
     def collect(pool, keys, counter):
         for serial, status, message in pool.map(probe, keys):
