@@ -241,12 +241,27 @@ def test_cache_only_backfill_keeps_unlisted_source(tmp_path, monkeypatch):
     assert cache.get_detail("293659") == previous
 
 
+@pytest.mark.parametrize("has_xml", [False, True])
+def test_published_law_restores_missing_history_on_another_runner(tmp_path, monkeypatch, has_xml):
+    _, xml, calls = _daily_laws(monkeypatch, tmp_path, ordinary=True)
+    assert update.update(check_full_list=True) == 1
+    monkeypatch.setattr(cache, "CACHE_DIR", tmp_path / "second-runner")
+    if has_xml:
+        cache.put_detail("293659", xml["293659"])
+    assert update.update(check_full_list=True) == 0
+    rows = cache.get_history("농수산물 품질관리법 시행규칙")
+    assert rows and [row["법령일련번호"] for row in rows] == ["293659"]
+    assert cache.get_detail("293659") == xml["293659"]
+    assert calls == ["293659"] * (1 if has_xml else 2)
+
+
 def test_published_cache_recovery_requires_exact_git_content(tmp_path, monkeypatch, caplog):
     repo, xml, calls = _daily_laws(monkeypatch, tmp_path, ordinary=True)
     mst = "293659"
     previous = cache.get_detail(mst)
     assert update.update(check_full_list=True) == 1
     cache.put_detail(mst, previous)
+    cache.put_history("농수산물 품질관리법 시행규칙", [])
     xml[mst] = xml[mst].replace("본문".encode(), b"different")
     assert update.update(check_full_list=True, days=0) == 0
     assert calls == [mst]
@@ -254,4 +269,5 @@ def test_published_cache_recovery_requires_exact_git_content(tmp_path, monkeypat
     assert calls == [mst, mst]
     assert "293659" in caplog.text
     assert cache.get_detail(mst) == previous
+    assert cache.get_history("농수산물 품질관리법 시행규칙") == []
     assert not subprocess.check_output(["git", "status", "--porcelain"], cwd=repo)

@@ -259,7 +259,7 @@ def _publication_blob(detail: dict, listed: dict) -> str:
 
 
 def _restore_recent_cache(recent: dict[str, dict], since: str) -> set[str]:
-    """After a rebuild, restore only XML that reproduces the published revision."""
+    """Reconcile recent XML and history entries against each published revision."""
     if not recent:
         return set()
     # Historical backfills can separate two recent issuances of the same law.
@@ -269,6 +269,7 @@ def _restore_recent_cache(recent: dict[str, dict], since: str) -> set[str]:
     ], cwd=KR_DIR.parent, text=True)
     review = set(recent)
     restored = 0
+    history_added = 0
     for record in log.split("\x1e")[1:]:
         message, changes = record.split("\0", 1)
         match = re.search(r"^법령MST: ([0-9]+)$", message, re.MULTILINE)
@@ -279,24 +280,30 @@ def _restore_recent_cache(recent: dict[str, dict], since: str) -> set[str]:
         if len(blobs) != 1:
             continue
         listed = recent[mst]
-        try:
-            if cache.get_detail(mst) and _publication_blob(get_law_detail(mst), listed) == blobs[0]:
-                review.remove(mst)
+        cached_blob = None
+        if cache.get_detail(mst):
+            try:
+                cached_blob = _publication_blob(_listed_detail(listed, live=False), listed)
+            except (ElementTree.ParseError, ValueError, RuntimeError):
+                pass
+        if cached_blob != blobs[0]:
+            try:
+                live = _listed_detail(listed, live=True)
+                if _publication_blob(live, listed) != blobs[0]:
+                    raise RuntimeError("Live detail differs from Git")
+                cache.put_verified_detail(mst, live["metadata"]["법령ID"], live["raw_xml"])
+            except (ElementTree.ParseError, ValueError, RuntimeError, OSError) as exc:
+                logger.warning("Keeping previous cache for published MST=%s (%s)", mst, type(exc).__name__)
                 continue
-        except (ElementTree.ParseError, ValueError, RuntimeError):
-            pass
-        try:
-            live = _listed_detail(listed, live=True)
-            if _publication_blob(live, listed) != blobs[0]:
-                raise RuntimeError("Live detail differs from Git")
-            cache.put_verified_detail(mst, live["metadata"]["법령ID"], live["raw_xml"])
-        except (ElementTree.ParseError, ValueError, RuntimeError, OSError) as exc:
-            logger.warning("Keeping previous cache for published MST=%s (%s)", mst, type(exc).__name__)
-            continue
+            restored += 1
+            logger.info("Restored published detail MST=%s from verified live XML", mst)
+        history = cache.get_history(listed["법령명한글"]) or []
+        if not any(row.get("법령일련번호") == mst for row in history):
+            retain_history_entry(listed)
+            history_added += 1
         review.remove(mst)
-        restored += 1
-        logger.info("Restored published detail MST=%s from verified live XML", mst)
-    logger.info("Recent law cache: published=%d restored=%d review=%d", len(recent), restored, len(review))
+    logger.info("Recent law cache: published=%d restored=%d history_added=%d review=%d",
+                len(recent), restored, history_added, len(review))
     return review
 
 
