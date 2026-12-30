@@ -238,11 +238,28 @@ def get_admrule_detail(serial_no: str | int, *, refresh: bool = False, listing: 
 
 
 def _detail_response(key: str, value: str) -> tuple[bytes, ElementTree.Element]:
+    try:
+        return _read_detail(key, value)
+    except ElementTree.ParseError:
+        sleep(BACKOFF_BASE_SECONDS)
+    try:
+        return _read_detail(key, value)
+    except (NoResultError, UpstreamXMLFailure) as exc:
+        raise SourceChanged(f"Inconsistent detail errors for {key}={value}") from exc
+
+
+def _read_detail(key: str, value: str) -> tuple[bytes, ElementTree.Element]:
     resp = _request(f"{LAW_API_BASE}/lawService.do", {"target": "admrul", key: value, "type": "XML"})
-    root = parse_detail(resp.content)
-    _require_no_api_error(root, f"admrul detail {key}={value}")
     if getattr(resp, "status_code", 200) != 200:
         raise RuntimeError(f"Unexpected HTTP status for admrule detail {key}={value}: {resp.status_code}")
+    try:
+        root = parse_detail(resp.content)
+    except ElementTree.ParseError as exc:
+        logger.warning("Malformed admrule XML %s=%s position=%s bytes=%d sha256=%s",
+                       key, value, getattr(exc, "position", None), len(resp.content),
+                       hashlib.sha256(resp.content).hexdigest())
+        raise
+    _require_no_api_error(root, f"admrul detail {key}={value}")
     _require_admrule_detail_root(root, value)
     return resp.content, root
 

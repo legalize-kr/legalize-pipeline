@@ -1265,9 +1265,10 @@ def test_omitted_current_rule_needs_two_explicit_no_results(tmp_path, monkeypatc
     module = fetch_cache if entrypoint == "fetch" else update
     monkeypatch.setattr(module, "fetch_all_current", lambda **kwargs: rows)
     missing = "<Law>일치하는 행정규칙이 없습니다.</Law>".encode()
-    responses = iter([missing, {"recovered": original, "unavailable": missing, "timeout": TimeoutError(),
-                                "wrong_serial": detail("3"), "malformed": b"<Law>",
-                                "api_error": "<Law><result>실패</result></Law>".encode()}[second]])
+    reply = {"recovered": original, "unavailable": missing, "timeout": TimeoutError(),
+             "wrong_serial": detail("3"), "malformed": b"<Law>",
+             "api_error": "<Law><result>실패</result></Law>".encode()}[second]
+    responses = iter([missing, reply, reply] if second == "malformed" else [missing, reply])
     calls = []
 
     def request(url, params):
@@ -1298,7 +1299,7 @@ def test_omitted_current_rule_needs_two_explicit_no_results(tmp_path, monkeypatc
             run()
         assert snapshot.load_current_snapshot() == previous
         assert not (cache.CACHE_DIR / "retired").exists()
-    assert calls == ["2", "2"]
+    assert calls == ["2"] * (3 if second == "malformed" else 2)
     assert cache.get_detail("2") == original
 
 

@@ -26,6 +26,7 @@ PAGE = """<!DOCTYPE html><html xmlns="http://www.w3.org/1999/xhtml"><head>
 alert("XML 파싱중 오류 발생");
 history.back();
 </script></head><body></body></html>""".encode()
+NO_RESULT = "<Law>일치하는 행정규칙이 없습니다.</Law>".encode()
 
 
 def row(serial, status="연혁"):
@@ -93,6 +94,44 @@ def test_original_null_titles_survive_cache_and_archive(server):
     assert api_client.get_admrule_detail("1") == raw
     assert analyze_cache.analyze(cache.CACHE_DIR)["total"] == 1
     assert calls == {"1": 1}
+
+
+def test_full_snapshot_rechecks_malformed_detail_before_writing_cache(server, tmp_path, caplog):
+    replies, calls, history, current, _ = server
+    history[:] = current
+    original = detail("2", live="Y")
+    cache.put_detail("2", original)
+    damaged = original.replace(b"<![CDATA[", b"\n" * 1351 + b"  \x01<![CDATA[")
+    recovered = original.replace("제1조".encode(), "제2조".encode())
+    replies["2"] = [damaged, recovered]
+
+    fetch_cache.refresh(published_repo=tmp_path, workers=1, skip_quota_check=True, verify_current=True)
+
+    assert calls == {"2": 2}
+    assert cache.get_detail("2") == recovered
+    assert snapshot.load_current_snapshot()["rules"] == {"72": "2"}
+    assert "ID=2" in caplog.text and hashlib.sha256(damaged).hexdigest() in caplog.text
+    assert f"bytes={len(damaged)}" in caplog.text and "position=(1352, 2)" in caplog.text
+    assert "제1조 본문" not in caplog.text and "OC=" not in caplog.text
+
+
+@pytest.mark.parametrize("second,error", [
+    (b"<AdmRulService>", ElementTree.ParseError),
+    (detail("3"), RuntimeError),
+    (NO_RESULT, api_client.SourceChanged),
+    (PAGE, api_client.SourceChanged),
+], ids=["malformed", "different-serial", "no-match", "error-page"])
+def test_malformed_detail_cannot_confirm_absence_or_replace_cached_xml(server, second, error):
+    replies, calls, *_ = server
+    original = detail("1")
+    cache.put_detail("1", original)
+    replies["1"] = [b"<AdmRulService>", second]
+    with pytest.raises(error) as exc:
+        api_client.get_admrule_detail("1", refresh=True, listing=row("1"))
+    assert not isinstance(exc.value, (api_client.NoResultError, api_client.UpstreamXMLFailure))
+    assert calls == {"1": 3 if second == PAGE else 2}
+    assert cache.get_detail("1") == original
+    assert not checkpoint.get_processed_serials()
 
 
 @pytest.mark.parametrize("bad", [
@@ -226,7 +265,8 @@ def test_changed_errors_fail_instead_of_deferring(server, second, tmp_path):
     replies["1"] = [PAGE, second]
     with pytest.raises(SystemExit):
         fetch_cache.refresh(published_repo=tmp_path, workers=1, skip_quota_check=True)
-    assert calls["1"] == 2
+    # A transport retry can return malformed XML, which gets its own recheck.
+    assert calls["1"] == (3 if second == b"<AdmRulService>" else 2)
     assert cache.get_detail("1") is None
     assert not snapshot.load_current_snapshot()
 
@@ -241,7 +281,14 @@ def test_limited_probe_is_strict_and_transient_error_can_recover(server):
     assert cache.get_detail("1") == detail("1")
 
 
-NO_RESULT = "<Law>일치하는 행정규칙이 없습니다.</Law>".encode()
+def test_rule_id_lookup_rechecks_malformed_xml_without_writing_cache(server, caplog):
+    replies, calls, *_ = server
+    recovered = detail("2", live="Y")
+    replies["72"] = [b"<AdmRulService>", recovered]
+    assert api_client.current_detail_by_id("72") == recovered
+    assert "LID=72" in caplog.text
+    assert calls == {"72": 2}
+    assert cache.get_detail("2") is None
 
 
 def test_listed_revision_recovers_only_its_own_xml_by_rule_id(server, tmp_path):

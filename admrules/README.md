@@ -59,6 +59,10 @@ and [2100000001016](https://www.law.go.kr/LSW/admRulLsInfoR.do?admRulSeq=2100000
 The detail API returned only an error page. There were no source XML bytes
 to repair locally. This differs from NUL bytes inside an otherwise available annex.
 
+If a detail response cannot be parsed, the collector logs the lookup identifier, parser position, byte count and SHA-256.
+It requests the same detail once more and validates the new response before caching it.
+A second malformed response stops the check. A subsequent no-match or upstream error page cannot confirm withdrawal.
+
 The collector handles an explicit no-match XML response separately.
 It waits and requests the same serial again. A valid second response follows the normal validation and cache path.
 After two explicit no-matches for a listed serial, the collector can query the [detail API](https://open.law.go.kr/LSO/openApi/guideResult.do?htmlName=admrulInfoGuide) by rule ID (`LID`).
