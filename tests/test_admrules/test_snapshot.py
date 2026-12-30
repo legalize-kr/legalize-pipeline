@@ -69,6 +69,48 @@ def test_repeal_reenact_writes_body(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("entrypoint", ["full", "daily"])
+def test_earlier_issue_taking_effect_later_preserves_publication_order(tmp_path, monkeypatch, entrypoint):
+    from types import SimpleNamespace
+
+    from admrules import api_client, weekend
+
+    monkeypatch.setattr(cache, "CACHE_DIR", tmp_path / "cache")
+    repo = tmp_path / "published"
+    init_repo(repo)
+    weekend.git(repo, "commit", "--allow-empty", "-m", "initial commit")
+    cache.put_detail("1", detail("1", issue="20240319", effective="20241231", status="N"))
+    cache.put_detail("2", detail("2", issue="20241224", effective="20241230"))
+    assert import_from_cache(repo, commit=True)["committed"] == 2
+    before = weekend.git(repo, "rev-parse", "HEAD")
+    rows = [source_row("2", 발령일자="20241224", 시행일자="20241230"),
+            source_row("1", 현행연혁구분="연혁", 발령일자="20240319", 시행일자="20241231")]
+    live = {"1": detail("1", issue="20240319", effective="20241231"),
+            "2": detail("2", issue="20241224", effective="20241230", status="N")}
+    calls = []
+
+    def request(url, params):
+        calls.append(params)
+        return SimpleNamespace(content=live["1" if params.get("LID") == "123" else params["ID"]])
+
+    monkeypatch.setattr(api_client, "_request", request)
+    if entrypoint == "full":
+        monkeypatch.setattr(fetch_cache, "fetch_all_current", lambda **kw: rows)
+        fetch_cache.refresh(published_repo=repo, workers=1, skip_quota_check=True, verify_current=True)
+    else:
+        monkeypatch.setattr(update, "fetch_all_current", lambda **kw: rows[:1] if "date_range" in kw else rows)
+        with pytest.raises(snapshot.RebuildRequired):
+            update.run(repo=repo, workers=1, commit=True)
+
+    assert {c.get("ID") or c["LID"] for c in calls} == {"1", "2", "123"}
+    assert snapshot.load_current_snapshot()["rules"] == {"123": "1"}
+    assert weekend.git(repo, "rev-parse", "HEAD") == before
+    candidate = tmp_path / "candidate"
+    weekend.build_candidate(repo, candidate, {"1", "2"})
+    assert weekend.read_history(candidate) == weekend.read_history(repo)
+    assert validate_current_snapshot(candidate, cache.CACHE_DIR / snapshot.SNAPSHOT_NAME) == []
+
+
+@pytest.mark.parametrize("entrypoint", ["full", "daily"])
 def test_effective_repeal_supersedes_stale_listing_but_preserves_issued_history(tmp_path, monkeypatch, entrypoint):
     from admrules import api_client, weekend
 

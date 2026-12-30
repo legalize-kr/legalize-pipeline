@@ -341,6 +341,34 @@ def test_rule_id_can_find_an_effective_revision_missing_from_both_lists(server, 
                                        "reason": "older_current_list_revision"}]
 
 
+@pytest.mark.parametrize("fault", ["unlisted", "mismatch", "another-date", "listed-date", "repeal", "two-current", "future"])
+def test_earlier_issue_cannot_displace_a_listing_without_confirmed_activation(server, tmp_path, fault):
+    replies, _, history, current, published = server
+    cache.put_detail("2", detail("2", live="Y"))
+    previous = snapshot.write_current_snapshot(current, history_entries=[])
+    effective = "20991231" if fault == "future" else "19950502"
+    candidate = {**row("1"), "행정규칙ID": "72", "발령일자": "19950319", "시행일자": effective}
+    if fault != "unlisted":
+        current.append(candidate)
+        published.add("1")
+    history[:] = current
+    earlier = detail("1", live="Y").replace(b">71<", b">72<").replace(b"19950501", b"19950319")
+    earlier = earlier.replace("시행일자>19950319".encode(), f"시행일자>{effective}".encode())
+    if fault == "another-date":
+        earlier = earlier.replace(b"19950502", b"19950503")
+    if fault == "repeal":
+        earlier = earlier.replace(b"200401", b"200404")
+    listed = detail("2", live="Y" if fault == "two-current" else "N")
+    if fault == "listed-date":
+        listed = listed.replace("시행일자>19950501".encode(), "시행일자>19950503".encode())
+    replies["2"] = [listed]
+    replies["1"] = [earlier]
+    replies["72"] = [earlier.replace("본문".encode(), "다른 본문".encode()) if fault == "mismatch" else earlier]
+    with pytest.raises(api_client.SourceChanged):
+        fetch_cache.refresh(published_repo=tmp_path, workers=1, verify_current=True, skip_quota_check=True)
+    assert snapshot.load_current_snapshot() == previous
+
+
 @pytest.mark.parametrize("in_history", [False, True])
 def test_confirmed_future_detail_keeps_the_current_list_selection(server, tmp_path, in_history):
     replies, calls, history, current, _ = server

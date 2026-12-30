@@ -139,6 +139,24 @@ def write_current_snapshot(entries: list[dict], history_entries: list[dict] | No
         if identity not in latest or key > latest[identity][0]:
             latest[identity] = (key, serial)
 
+    # nw=1 also carries earlier issues that take effect after the listed revision.
+    # Check both details even when the daily issue window misses the activation.
+    delayed = {}
+    for entry in entries:
+        identity = entry.get("행정규칙ID")
+        if identity not in rules or entry.get("현행연혁구분") != "연혁" or _listed_repeal(entry):
+            continue
+        listed = grouped[identity][rules[identity]]
+        issued = _source_date(entry, "발령일자")
+        effective = _source_date(entry, "시행일자")
+        listed_effective = _source_date(listed, "시행일자")
+        serial = entry.get("행정규칙일련번호", "")
+        if (serial.isascii() and serial.isdecimal() and serial not in grouped[identity]
+                and issued and selected_dates[identity] and issued < selected_dates[identity] <= observed_on
+                and listed_effective and effective and listed_effective < effective <= observed_on):
+            later.setdefault(identity, set()).add(serial)
+            delayed.setdefault(identity, {})[serial] = (issued, effective)
+
     # nw=1 can list a repeal outside the daily issue window alongside its predecessor.
     repeals = {}
     for entry in chain(entries, history_entries or ()):
@@ -160,6 +178,7 @@ def write_current_snapshot(entries: list[dict], history_entries: list[dict] | No
         selected = _resolve_later_revisions(
             identity, grouped[identity][listed_serial], serials, selected_dates[identity], observed_on, excluded,
             single_listing=len(grouped[identity]) == 1, repeals=repeals.get(identity, {}),
+            delayed=delayed.get(identity, {}),
         )
         if selected is None:
             del rules[identity]
@@ -275,8 +294,8 @@ def _is_later_revision(metadata: dict, selected_on: date, observed_on: date) -> 
 
 def _resolve_later_revisions(identity: str, listing: dict, candidates: set[str], selected_on: date,
                              observed_on: date, excluded: list[dict], *, single_listing: bool,
-                             repeals: dict[str, tuple[date, date]]) -> str | None:
-    from .api_client import NoResultError, get_admrule_detail
+                             repeals: dict[str, tuple[date, date]], delayed: dict[str, tuple[date, date]]) -> str | None:
+    from .api_client import NoResultError, current_detail_by_id, get_admrule_detail
     from .import_admrules import metadata_from_raw
 
     listed = listing["행정규칙일련번호"]
@@ -300,8 +319,21 @@ def _resolve_later_revisions(identity: str, listing: dict, candidates: set[str],
             raise SourceChanged(f"Current admrule revision conflict: {identity}/{serial}: unknown live status")
         if serial == listed and is_repeal_revision(metadata):
             raise SourceChanged(f"Current admrule revision conflict: {identity}/{serial}: listed detail is a repeal")
-        if serial == listed and repeals and _source_date(metadata, "발령일자") != selected_on:
+        if serial == listed and (repeals or delayed) and _source_date(metadata, "발령일자") != selected_on:
             raise SourceChanged(f"Current admrule issue date changed: {identity}/{serial}")
+        if serial == listed and delayed and any(
+            _source_date(metadata, key) != _source_date(listing, key) for key in ("발령일자", "시행일자")
+        ):
+            raise SourceChanged(f"Current admrule dates differ from listing: {identity}/{serial}")
+        if serial in delayed:
+            dates = (_source_date(metadata, "발령일자"), _source_date(metadata, "시행일자"))
+            if b"\0" in raw or is_repeal_revision(metadata) or dates != delayed[serial]:
+                raise SourceChanged(f"Admrule activation differs from listing: {identity}/{serial}")
+            if status == "Y":
+                if current_detail_by_id(identity) != raw:
+                    raise SourceChanged(f"Unconfirmed admrule activation: {identity}/{serial}")
+                current.append(serial)
+            continue
         if serial in repeals:
             dates = (_source_date(metadata, "발령일자"), _source_date(metadata, "시행일자"))
             if not is_repeal_revision(metadata) or dates != repeals[serial]:
