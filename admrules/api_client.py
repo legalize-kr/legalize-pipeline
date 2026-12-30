@@ -21,6 +21,7 @@ from .config import (
     MAX_RETRIES,
     REQUEST_DELAY_SECONDS,
 )
+from .converter import has_current_content
 from .detail_xml import parse_detail
 
 logger = logging.getLogger(__name__)
@@ -206,7 +207,23 @@ def get_admrule_detail(serial_no: str | int, *, refresh: bool = False, listing: 
             raw = _live_detail(serial_no, expected_id=expected_id)
         except UpstreamXMLFailure as exc:
             raise SourceChanged(f"Inconsistent detail errors for ID={serial_no}") from exc
-        logger.info("Recovered admrule detail on retry for ID=%s", serial_no)
+        except NoResultError:
+            # LID identifies a rule, not an issuance. Never cache a different
+            # revision (even one with the same title) under the requested ID.
+            if (not listing or listing.get("행정규칙일련번호") != serial_no
+                    or not listing.get("행정규칙ID") or not listing.get("발령일자")):
+                raise
+            raw = current_detail_by_id(listing["행정규칙ID"])
+            if raw is None:
+                raise
+            root = parse_detail(raw)
+            fields = ("행정규칙명", "발령일자", "발령번호", "시행일자", "제개정구분코드")
+            if (root.findtext(".//행정규칙일련번호") != serial_no
+                    or any(listing.get(key) and listing[key] != root.findtext(".//" + key) for key in fields)):
+                raise
+            logger.info("Recovered listed admrule ID=%s via LID=%s", serial_no, listing["행정규칙ID"])
+        else:
+            logger.info("Recovered admrule detail on retry for ID=%s", serial_no)
     if b"\0" in raw:
         root = parse_detail(raw)
         fields = ("행정규칙ID", "행정규칙명", "발령일자", "발령번호", "시행일자", "제개정구분코드")
@@ -220,18 +237,31 @@ def get_admrule_detail(serial_no: str | int, *, refresh: bool = False, listing: 
     return raw
 
 
-def _live_detail(serial_no: str, *, expected_id: str | None = None) -> bytes:
-    resp = _request(f"{LAW_API_BASE}/lawService.do", {
-        "target": "admrul",
-        "ID": serial_no,
-        "type": "XML",
-    })
-    raw = resp.content
-    root = parse_detail(raw)
-    _require_no_api_error(root, f"admrul detail ID={serial_no}")
+def _detail_response(key: str, value: str) -> tuple[bytes, ElementTree.Element]:
+    resp = _request(f"{LAW_API_BASE}/lawService.do", {"target": "admrul", key: value, "type": "XML"})
+    root = parse_detail(resp.content)
+    _require_no_api_error(root, f"admrul detail {key}={value}")
     if getattr(resp, "status_code", 200) != 200:
-        raise RuntimeError(f"Unexpected HTTP status for admrule detail ID={serial_no}: {resp.status_code}")
-    _require_admrule_detail_root(root, serial_no)
+        raise RuntimeError(f"Unexpected HTTP status for admrule detail {key}={value}: {resp.status_code}")
+    _require_admrule_detail_root(root, value)
+    return resp.content, root
+
+
+def current_detail_by_id(identity: str) -> bytes | None:
+    """Read the live current version without changing any serial's cache."""
+    try:
+        raw, root = _detail_response("LID", identity)
+    except NoResultError:
+        return None
+    serial = root.findtext(".//행정규칙일련번호", "")
+    if (root.findtext(".//행정규칙ID") != identity or not serial.isascii() or not serial.isdecimal()
+            or root.findtext(".//현행여부") != "Y" or not has_current_content(raw)):
+        raise SourceChanged(f"Invalid current admrule detail for LID={identity}")
+    return raw
+
+
+def _live_detail(serial_no: str, *, expected_id: str | None = None) -> bytes:
+    raw, root = _detail_response("ID", serial_no)
     returned_serial = root.findtext(".//행정규칙일련번호") or root.findtext(".//ID")
     if returned_serial != serial_no:
         raise RuntimeError(f"admrule detail serial mismatch: requested={serial_no} returned={returned_serial}")

@@ -100,6 +100,8 @@ def run(
         selection = write_current_snapshot(current, history_entries=entries, repo=repo, workers=workers,
                                            read_full_history=fetch_all_current)
     if full_run and commit:
+        # Live details can establish a current revision before either list includes it.
+        import_serials.extend(sorted(set(selection["rules"].values()) - committed_serials - set(import_serials)))
         import_stats = _publish_incremental(repo, import_serials, selection)
     else:
         import_stats = import_from_cache(repo, limit=None, commit=commit, serials=import_serials, skip_dedup=commit)

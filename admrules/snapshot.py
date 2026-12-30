@@ -54,7 +54,7 @@ def write_current_snapshot(entries: list[dict], history_entries: list[dict] | No
         if len(candidates) > 1:
             current = []
             for serial in candidates:
-                raw = get_admrule_detail(serial, refresh=True)
+                raw = get_admrule_detail(serial, refresh=True, listing=candidates[serial])
                 metadata = metadata_from_raw(raw)
                 if admrule_identity(metadata) != identity or metadata["행정규칙일련번호"] != serial:
                     raise SourceChanged(f"Current admrule identity mismatch: {identity}/{serial}")
@@ -81,7 +81,7 @@ def write_current_snapshot(entries: list[dict], history_entries: list[dict] | No
             raise SourceChanged(f"Missing current admrule detail: {identity}/{serial}")
         metadata = metadata_from_raw(raw)
         if admrule_identity(metadata) != identity or metadata["행정규칙일련번호"] != serial:
-            raw = get_admrule_detail(serial, refresh=True)
+            raw = get_admrule_detail(serial, refresh=True, listing=entry)
             metadata = metadata_from_raw(raw)
             if admrule_identity(metadata) != identity or metadata["행정규칙일련번호"] != serial:
                 raise SourceChanged(f"Current admrule identity mismatch: {identity}/{serial}")
@@ -158,7 +158,7 @@ def write_current_snapshot(entries: list[dict], history_entries: list[dict] | No
     for identity, serials in sorted(later.items()):
         listed_serial = rules[identity]
         selected = _resolve_later_revisions(
-            identity, listed_serial, serials, selected_dates[identity], observed_on, excluded,
+            identity, grouped[identity][listed_serial], serials, selected_dates[identity], observed_on, excluded,
             single_listing=len(grouped[identity]) == 1, repeals=repeals.get(identity, {}),
         )
         if selected is None:
@@ -219,11 +219,21 @@ def write_current_snapshot(entries: list[dict], history_entries: list[dict] | No
     refreshed = 0
     if repo is not None:
         checked = later.keys() | {entry["id"] for entry in supplemental}
-        refreshed = _refresh_changed_details(rules, repo, paths, required, workers, checked, changed_metadata, verify_current)
+        refreshed = _refresh_changed_details(rules, repo, paths, required, workers, checked, changed_metadata,
+                                             verify_current, grouped)
     for identity, serial in rules.items():
         raw, metadata = _selected_detail(identity, serial)
         if metadata.get("현행여부") == "N":
-            conflicts.append({"id": identity, "serial": serial, "reason": "current_list_detail_disagreement"})
+            # The current and history lists can both lag behind the detail service.
+            alternative = (_confirmed_successor(identity, metadata, observed_on)
+                           if repo is not None and identity not in later else None)
+            if alternative:
+                conflicts.append({"id": identity, "serial": alternative, "listed_serial": serial,
+                                  "reason": "older_current_list_revision"})
+                rules[identity] = serial = alternative
+                raw, metadata = _selected_detail(identity, serial)
+            else:
+                conflicts.append({"id": identity, "serial": serial, "reason": "current_list_detail_disagreement"})
         if has_current_content(raw):
             required.add(identity)
         elif identity in required:
@@ -262,17 +272,18 @@ def _is_later_revision(metadata: dict, selected_on: date, observed_on: date) -> 
             and not _listed_repeal(metadata))
 
 
-def _resolve_later_revisions(identity: str, listed: str, candidates: set[str], selected_on: date,
+def _resolve_later_revisions(identity: str, listing: dict, candidates: set[str], selected_on: date,
                              observed_on: date, excluded: list[dict], *, single_listing: bool,
                              repeals: dict[str, tuple[date, date]]) -> str | None:
     from .api_client import NoResultError, get_admrule_detail
     from .import_admrules import metadata_from_raw
 
+    listed = listing["행정규칙일련번호"]
     current = []
     unavailable = 0
     for serial in [listed, *sorted(candidates)]:
         try:
-            raw = get_admrule_detail(serial, refresh=True)
+            raw = get_admrule_detail(serial, refresh=True, listing=listing if serial == listed else None)
         except NoResultError:
             if serial == listed or serial in repeals:
                 raise
@@ -311,8 +322,31 @@ def _resolve_later_revisions(identity: str, listed: str, candidates: set[str], s
     return current[0]
 
 
+def _confirmed_successor(identity: str, listed: dict, observed_on: date) -> str | None:
+    """An unlisted successor needs independent, identical ID and LID responses."""
+    from .api_client import _live_detail, current_detail_by_id
+    from .import_admrules import metadata_from_raw
+
+    raw = current_detail_by_id(identity)
+    if raw is None:
+        return None
+    meta = metadata_from_raw(raw)
+    serial = meta["행정규칙일련번호"]
+    issued = _source_date(listed, "발령일자")
+    cached = cache.get_detail(serial)
+    if (b"\0" in raw or not issued or not _source_date(meta, "시행일자")
+            or (cached and metadata_from_raw(cached)["행정규칙ID"] != identity)
+            or not _is_later_revision(meta, issued, observed_on)
+            or _live_detail(serial, expected_id=identity) != raw):
+        raise SourceChanged(f"Unconfirmed current admrule successor: {identity}/{serial}")
+    cache.put_detail(serial, raw)
+    logger.warning("Both detail lookups confirm unlisted current admrule %s/%s", identity, serial)
+    return serial
+
+
 def _refresh_changed_details(rules: dict, repo: Path, paths: dict[str, str], required: set[str],
-                             workers: int, checked: Set[str], changed_metadata: set[str], verify_current: bool) -> int:
+                             workers: int, checked: Set[str], changed_metadata: set[str],
+                             verify_current: bool, grouped: dict) -> int:
     from .api_client import get_admrule_detail
     from .validate import _frontmatter_and_body
 
@@ -331,7 +365,7 @@ def _refresh_changed_details(rules: dict, repo: Path, paths: dict[str, str], req
 
     def refresh(item):
         identity, serial = item
-        get_admrule_detail(serial, refresh=True)
+        get_admrule_detail(serial, refresh=True, listing=grouped[identity][serial])
         raw, _ = _selected_detail(identity, serial)
         if identity in required and not has_current_content(raw):
             raise RuntimeError(f"Current admrule body regression: {identity}/{serial}")

@@ -47,10 +47,11 @@ def retry_source_change(operation):
                     # A new list can move a failed revision between current and
                     # history. A cache hit must not clear a failed live probe.
                     previous = kwargs.get("_recheck", set())
-                    if exc.serials & previous:
-                        raise
                     kwargs["_recheck"] = previous | exc.serials
                     delay = next(missing_delays, None)
+                    if delay is not None and exc.serials & previous:
+                        # The same detail can lag behind the lists for tens of minutes.
+                        delay = 30 * 60
                 else:
                     delay = next(list_delays if isinstance(exc, _ListChanged) else detail_delays, None)
                 if delay is None:

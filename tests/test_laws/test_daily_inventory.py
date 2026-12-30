@@ -5,7 +5,15 @@ from types import SimpleNamespace
 
 import pytest
 
-from laws import api_client, cache, checkpoint, fetch_cache, git_engine, update
+from laws import (
+    api_client,
+    cache,
+    checkpoint,
+    failures,
+    fetch_cache,
+    git_engine,
+    update,
+)
 
 
 def _page(total, *rows):
@@ -22,6 +30,7 @@ def _isolate(tmp_path, monkeypatch):
     monkeypatch.setattr(api_client, "ensure_headroom", lambda **kw: None)
     monkeypatch.setattr(api_client, "record_requests", lambda *a, **kw: None)
     monkeypatch.setattr(cache, "CACHE_DIR", tmp_path / "cache")
+    monkeypatch.setattr(failures, "FAILED_FILE", tmp_path / "failures.json")
     monkeypatch.setattr(checkpoint, "CHECKPOINT_FILE", tmp_path / "checkpoint.json")
 
 
@@ -107,3 +116,60 @@ def test_daily_recovers_future_and_history_only_laws(tmp_path, monkeypatch):
     monkeypatch.setattr(update, "commit_law", lambda *a, **kw: None)
     with pytest.raises(RuntimeError, match="105"):
         update.update(check_full_list=True)
+
+
+def _joint_law(monkeypatch, tmp_path, *, numbers="00810,00842", kinds="농림축산식품부령,해양수산부령"):
+    repo = tmp_path / "repo"
+    subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True)
+    for args in (["config", "user.name", "Test"], ["config", "user.email", "test@example.invalid"],
+                 ["commit", "--allow-empty", "-qm", "initial"]):
+        subprocess.run(["git", *args], cwd=repo, check=True)
+    monkeypatch.setattr(update, "KR_DIR", repo / "kr")
+    monkeypatch.setattr(git_engine, "LAW_REPO", repo)
+    monkeypatch.setattr(update, "LAW_API_KEY", "test")
+    monkeypatch.setattr(update, "search_laws", lambda **kw: {"totalCnt": 0, "laws": []})
+    name = "농수산물 품질관리법 시행규칙"
+    html = "총<strong>2</strong>건"
+    for index, (mst, kind, number, status) in enumerate([
+        ("293659", "해양수산부령,", "00842,", "현행"),
+        ("293725", kinds, numbers, "연혁"),
+    ], 1):
+        fields = (index, f'<a href="?MST={mst}">{name}</a>', "농림축산식품부,해양수산부", "일부개정",
+                  kind, f"제 {number}호", "2026.12.29", "2026.12.29", status)
+        html += "<tr>" + "".join(f"<td>{v}</td>" for v in fields) + "</tr>"
+        joint = ("<공동부령><공동부령구분>해양수산부령</공동부령구분><공포번호>00842</공포번호></공동부령>"
+                 if mst == "293725" else "")
+        primary, ministry = ("00810", "농림축산식품부령") if joint else ("00842", "해양수산부령")
+        cache.put_detail(mst, (
+            f"<법령><기본정보><법령ID>006972</법령ID><법령명_한글>{name}</법령명_한글>"
+            f"<법종구분>{ministry}</법종구분><공포일자>20261229</공포일자><공포번호>{primary}</공포번호>"
+            f"<시행일자>20261229</시행일자><공동부령정보>{joint}</공동부령정보></기본정보>"
+            f"<조문><조문단위><조문번호>1</조문번호><조문여부>조문</조문여부>"
+            f"<조문내용>제1조 본문 {mst}</조문내용></조문단위></조문></법령>"
+        ).encode())
+    monkeypatch.setattr(api_client, "_request", lambda url, params: SimpleNamespace(text=html))
+    return repo
+
+
+@pytest.mark.parametrize("numbers,kinds", [
+    ("00810,00842", "농림축산식품부령,해양수산부령"),
+    ("842,810", "해양수산부령,농림축산식품부령"),
+])
+def test_joint_orders_follow_primary_xml_number_and_preserve_history(tmp_path, monkeypatch, numbers, kinds):
+    repo = _joint_law(monkeypatch, tmp_path, numbers=numbers, kinds=kinds)
+    assert update.update(check_full_list=True) == 2
+    path = "kr/농수산물품질관리법/시행규칙.md"
+    for ref, mst, number in [("HEAD~1", "293725", "00810"), ("HEAD", "293659", "00842")]:
+        body = subprocess.check_output(["git", "show", f"{ref}:{path}"], cwd=repo, text=True)
+        assert f"본문 {mst}" in body and f"공포번호: '{number}'" in body
+    rows = cache.get_history("농수산물 품질관리법 시행규칙")
+    assert {row["법령일련번호"]: row["공포번호"] for row in rows} == {"293725": numbers, "293659": "00842,"}
+    assert update.update(check_full_list=True) == 0
+
+
+@pytest.mark.parametrize("numbers", ["00842,00810", "00810,99999", "00810,", "00810,,00842", "00810,00842,00842"])
+def test_joint_order_must_match_every_ministry_number_pair(tmp_path, monkeypatch, numbers):
+    _joint_law(monkeypatch, tmp_path, numbers=numbers)
+    with pytest.raises(RuntimeError, match="293725"):
+        update.update(check_full_list=True)
+    assert "293725" not in update._committed_msts()

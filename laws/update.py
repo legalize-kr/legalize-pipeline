@@ -15,6 +15,7 @@ import logging
 import re
 import subprocess
 from datetime import datetime, timedelta
+from xml.etree import ElementTree
 from zoneinfo import ZoneInfo
 
 import yaml
@@ -217,6 +218,28 @@ def _append_missing_cache_history_msts(
     return added
 
 
+def _joint_order_detail(listed: dict) -> dict:
+    """Match the full set of ministry/number pairs before sorting by the XML primary."""
+    mst = listed["법령일련번호"]
+    detail = get_law_detail(mst)
+    basic = ElementTree.fromstring(detail["raw_xml"]).find("기본정보")
+    kinds = [kind.strip() for kind in listed["법령구분"].split(",")]
+    numbers = [number.strip() for number in listed["공포번호"].split(",")]
+    if kinds[-1] == numbers[-1] == "":
+        # lsHistory can leave one empty joint slot after a single issuer.
+        kinds.pop()
+        numbers.pop()
+    if basic is not None and len(kinds) == len(numbers) and all(kinds):
+        pairs = [(basic.findtext("법종구분", ""), basic.findtext("공포번호", ""))]
+        pairs.extend((order.findtext("공동부령구분", ""), order.findtext("공포번호", ""))
+                     for order in basic.findall("공동부령정보/공동부령"))
+        if (pairs[0] == (detail["metadata"]["법령구분"], detail["metadata"]["공포번호"])
+                and all(n.isdecimal() for n in numbers) and all(n.isdecimal() for _, n in pairs)
+                and sorted((k, int(n)) for k, n in zip(kinds, numbers)) == sorted((k, int(n)) for k, n in pairs)):
+            return detail
+    raise RuntimeError(f"Joint order does not match the listed issuance for MST={mst}")
+
+
 def update(
     days: int = 14,
     law_type_filter: str | None = None,
@@ -371,12 +394,20 @@ def update(
     # must come from Git so a freshly cloned/generated result repo converges
     # even if the local checkpoint is stale or ahead.
     new_laws = [law for law in all_laws if law["법령일련번호"]]
-    new_laws.sort(key=lambda x: entry_sort_key(
-        x.get("공포일자", ""),
-        x.get("법령명한글", ""),
-        x.get("공포번호", ""),
-        x.get("법령일련번호", ""),
-    ))
+    joint_details = {}
+    if check_full_list:
+        for law in new_laws:
+            mst = law["법령일련번호"]
+            listed = inventory.get(mst)
+            if listed and ("," in listed["공포번호"] or "," in listed["법령구분"]):
+                joint_details[mst] = _joint_order_detail(listed)
+
+    def sort_key(law: dict):
+        mst = law["법령일련번호"]
+        primary = joint_details[mst]["metadata"] if mst in joint_details else law
+        return entry_sort_key(law.get("공포일자", ""), law.get("법령명한글", ""), primary.get("공포번호", ""), mst)
+
+    new_laws.sort(key=sort_key)
 
     logger.info(f"Found {len(all_laws)} results, {len(new_laws)} commit candidates")
 
@@ -415,13 +446,14 @@ def update(
                 )
                 continue
 
-            detail = get_law_detail(mst)
+            detail = joint_details.get(mst) or get_law_detail(mst)
             meta = detail["metadata"]
             law_type = meta.get("법령구분", "")
             if check_full_list and mst in inventory:
                 listed = inventory[mst]
                 if (not meta.get("법령ID") or meta["공포일자"] != listed["공포일자"]
-                        or (meta.get("공포번호") and meta["공포번호"].lstrip("0") != listed["공포번호"].lstrip("0"))
+                        or (mst not in joint_details and meta.get("공포번호")
+                            and meta["공포번호"].lstrip("0") != listed["공포번호"].lstrip("0"))
                         or normalize_history_law_name(meta["법령명한글"]) != normalize_history_law_name(listed["법령명한글"])):
                     raise RuntimeError(f"Law detail does not match the listed issuance for MST={mst}")
 

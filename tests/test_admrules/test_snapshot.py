@@ -87,7 +87,7 @@ def test_effective_repeal_supersedes_stale_listing_but_preserves_issued_history(
     before = weekend.git(repo, "rev-parse", "HEAD")
     calls = []
 
-    def live(serial, *, refresh):
+    def live(serial, *, refresh, listing=None):
         assert refresh
         calls.append(serial)
         if serial == "1":
@@ -129,7 +129,7 @@ def test_unconfirmed_repeal_cannot_remove_a_listing(tmp_path, monkeypatch, case)
     repeal = source_row("2", 현행연혁구분="연혁", 발령일자="20240201", 시행일자=effective,
                         제개정구분명="타법폐지", 제개정구분코드="200410")
 
-    def live(serial, *, refresh):
+    def live(serial, *, refresh, listing=None):
         if serial == "1":
             return detail("1", status="Y" if case == "live_current" else "N",
                           issue="20240401" if case == "changed_predecessor" else "20240101")
@@ -185,6 +185,7 @@ def test_future_revision_stays_in_history_and_current_body_is_restored(tmp_path,
 
     # Activation must work after the publication lookback and after deduplication.
     from admrules import api_client
+    monkeypatch.setattr(api_client, "current_detail_by_id", lambda identity: None)
     monkeypatch.setattr(api_client, "get_admrule_detail", lambda serial, **kwargs: cache.get_detail(serial))
     monkeypatch.setattr(update, "fetch_all_current", lambda **kwargs: [source_row("2")] if kwargs.get("history") is False else [])
     monkeypatch.setattr(fetch_cache, "get_admrule_detail", lambda serial, **kwargs: cache.get_detail(serial))
@@ -419,7 +420,8 @@ def test_current_identity_change_refreshes_detail_before_selection(tmp_path, mon
     monkeypatch.setattr(cache, "CACHE_DIR", tmp_path / "cache")
     cache.put_detail("1", detail("1").replace(b">123<", b">456<"))
     calls = []
-    def refreshed(serial, *, refresh):
+    def refreshed(serial, *, refresh, listing):
+        assert listing == source_row(serial)
         calls.append((serial, refresh))
         cache.put_detail(serial, detail(serial))
         return detail(serial)
@@ -1146,18 +1148,23 @@ def test_weekend_rechecks_current_body_even_without_changed_metadata(tmp_path, m
     headroom = []
     monkeypatch.setattr(fetch_cache, "ensure_headroom", lambda expected_requests, **kw: headroom.append(expected_requests))
     calls = []
-    monkeypatch.setattr(api_client.requests, "get", lambda url, params, timeout: calls.append(params["ID"]) or
-                        SimpleNamespace(content=corrected, status_code=200, raise_for_status=lambda: None))
+
+    def get(url, params, timeout):
+        calls.append(params.get("ID", params.get("LID")))
+        raw = corrected if "ID" in params else "<Law>일치하는 행정규칙이 없습니다.</Law>".encode()
+        return SimpleNamespace(content=raw, status_code=200, raise_for_status=lambda: None)
+
+    monkeypatch.setattr(api_client.requests, "get", get)
     monkeypatch.setattr(fetch_cache, "fetch_all_current", lambda **kw: [source_row("1")] if kw.get("history") is False
                         else [source_row("1"), source_row("2", 현행연혁구분="연혁")])
     fetch_cache.refresh(published_repo=repo, workers=1, skip_quota_check=True)
     assert not calls
     fetch_cache.refresh(published_repo=repo, workers=1, verify_current=True)
     assert headroom == [1, 1]
-    assert quota == [1]
+    assert quota == [1, 1]
     assert snapshot.load_current_snapshot()["conflicts"] == [
         {"id": "123", "serial": "1", "reason": "current_list_detail_disagreement"}]
-    assert calls == ["1"]
+    assert calls == ["1", "123"]
     assert cache.get_detail("1") == corrected
     with pytest.raises(snapshot.RebuildRequired):
         snapshot.require_current_snapshot(repo, snapshot.load_current_snapshot())
@@ -1348,6 +1355,6 @@ def test_daily_window_cannot_hide_listed_history(tmp_path, monkeypatch):
         content="<Law>일치하는 행정규칙이 없습니다.</Law>".encode()))
     with pytest.raises(api_client.NoResultError, match="still listed"):
         update.run(repo=tmp_path / "out", workers=1)
-    assert len(history_checks) == 2
+    assert len(history_checks) == 3
     assert snapshot.load_current_snapshot() == previous
     assert not (tmp_path / "out").exists()

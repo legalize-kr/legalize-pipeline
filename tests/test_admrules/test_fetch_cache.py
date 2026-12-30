@@ -118,14 +118,14 @@ def test_relisted_revision_cannot_pass_the_retry_with_cached_current_xml(verifie
     fetch_cache.cache.put_detail(serial, cached)
     history = {"행정규칙일련번호": serial, "행정규칙ID": "2", "현행연혁구분": "연혁"}
     current = {**history, "현행연혁구분": "현행"}
-    inventories = iter([[history], [history], [current], [current]])
+    inventories = iter([[history], [history], [current], [current], [current], [current]])
     monkeypatch.setattr(fetch_cache, "fetch_all_current", lambda **kwargs: next(inventories))
     monkeypatch.setattr(fetch_cache, "committed_serials", lambda repo: set())
     monkeypatch.setattr(snapshot, "write_current_snapshot", Mock(side_effect=AssertionError("unverified serial")))
     with pytest.raises(fetch_cache.NoResultError) as error:
         fetch_cache.refresh(published_repo=tmp_path / "repo", workers=1, skip_quota_check=True)
     assert error.value.serials == {serial}
-    assert verified_no_result.call_count == 4
+    assert verified_no_result.call_count == 6
     assert fetch_cache.cache.get_detail(serial) == cached
     assert not (fetch_cache.cache.CACHE_DIR / "current_snapshot.json").exists()
 
@@ -183,7 +183,7 @@ def test_verified_no_result_preserves_current_selection(verified_no_result, tmp_
 
     with pytest.raises(fetch_cache.NoResultError, match="Missing live details"):
         run()
-    assert verified_no_result.call_count == 4
+    assert verified_no_result.call_count == 6
     assert path.read_bytes() == before
     prune.assert_not_called()
     assert not (tmp_path / "output").exists()
@@ -422,3 +422,20 @@ def test_persistently_incomplete_pages_stop_before_detail_fetch(monkeypatch):
     assert search.call_count == 4
     assert waits == [30, 90, 180]
     details.assert_not_called()
+
+
+def test_same_missing_revision_can_recover_after_a_second_inventory(verified_no_result, monkeypatch):
+    from admrules import snapshot
+
+    waits = []
+    monkeypatch.setattr(fetch_cache, "sleep", waits.append)
+    rows = [{"행정규칙일련번호": "1", "행정규칙ID": "1", "현행연혁구분": "현행"}]
+    inventory = Mock(return_value=rows)
+    monkeypatch.setattr(fetch_cache, "fetch_all_current", inventory)
+    recovered = ("<AdmRulService><행정규칙일련번호>1</행정규칙일련번호><행정규칙ID>1</행정규칙ID>"
+                 "<현행여부>Y</현행여부><조문내용>제1조 본문</조문내용></AdmRulService>").encode()
+    verified_no_result.side_effect = [verified_no_result.return_value] * 4 + [SimpleNamespace(content=recovered)]
+    assert fetch_cache.refresh(workers=1, skip_quota_check=True) == {"1"}
+    assert inventory.call_count == 6 and len(waits) == 2 and waits[1] > waits[0]
+    assert fetch_cache.cache.get_detail("1") == recovered
+    assert snapshot.load_current_snapshot()["rules"] == {"1": "1"}

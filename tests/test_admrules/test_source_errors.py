@@ -2,13 +2,22 @@
 
 import hashlib
 import json
+import subprocess
 from collections import Counter
 from xml.etree import ElementTree
 
 import pytest
 import requests
 
-from admrules import analyze_cache, api_client, cache, checkpoint, fetch_cache, snapshot
+from admrules import (
+    analyze_cache,
+    api_client,
+    cache,
+    checkpoint,
+    fetch_cache,
+    snapshot,
+    update,
+)
 from admrules.converter import has_current_content, xml_to_markdown
 from admrules.import_admrules import metadata_from_raw
 
@@ -39,6 +48,7 @@ def server(tmp_path, monkeypatch):
     monkeypatch.setattr(cache, "CACHE_DIR", tmp_path / "admrule")
     monkeypatch.setattr(checkpoint, "CHECKPOINT_FILE", tmp_path / "checkpoint.json")
     monkeypatch.setattr(api_client, "LAW_API_KEY", "test")
+    monkeypatch.setattr(fetch_cache, "sleep", lambda _: None)
     monkeypatch.setattr(api_client, "BACKOFF_BASE_SECONDS", 0)
     monkeypatch.setattr(api_client, "MAX_RETRIES", 1)
     monkeypatch.setattr(api_client._throttle, "wait", lambda: None)
@@ -48,7 +58,7 @@ def server(tmp_path, monkeypatch):
     monkeypatch.setattr(api_client, "record_requests", lambda count, **kw: attempts.append(count))
 
     def get(url, params, timeout):
-        serial = params.get("ID", params.get("LM"))
+        serial = params.get("ID", params.get("LID", params.get("LM")))
         values = replies[serial]
         answer = values[min(calls[serial], len(values) - 1)]
         calls[serial] += 1
@@ -229,3 +239,100 @@ def test_limited_probe_is_strict_and_transient_error_can_recover(server):
     assert fetch_cache.fetch_details([row("1")], limit=1).snapshot() == (0, 1, 0)
     assert calls["1"] == 4
     assert cache.get_detail("1") == detail("1")
+
+
+NO_RESULT = "<Law>일치하는 행정규칙이 없습니다.</Law>".encode()
+
+
+def test_listed_revision_recovers_only_its_own_xml_by_rule_id(server, tmp_path):
+    replies, calls, history, *_ = server
+    history[:] = [row("2", "현행")]
+    replies["2"] = [NO_RESULT]
+    replies["72"] = [detail("2", live="Y")]
+    fetch_cache.refresh(published_repo=tmp_path, workers=1, skip_quota_check=True)
+    assert calls["2"] == 4 and calls["72"] == 2
+    assert cache.get_detail("2") == replies["72"][0]
+    assert checkpoint.get_processed_serials() == {"2"}
+    assert snapshot.load_current_snapshot()["rules"] == {"72": "2"}
+
+
+@pytest.mark.parametrize("alternate", [
+    NO_RESULT, detail("1", live="Y"), detail("2", live="Y").replace(b">2<", b">3<"),
+    detail("2", live="Y").replace(b"19950501", b"19950502"), detail("2", live="N"),
+    detail("2", live="Y").replace("제1조 본문".encode(), b""),
+    (206, detail("2", live="Y")), b"<AdmRulService>", PAGE,
+], ids=["empty", "other-id", "other-serial", "date", "not-current", "empty-body", "partial", "truncated", "error"])
+def test_bad_alternate_cannot_replace_cached_revision(server, alternate):
+    replies, calls, *_ = server
+    previous = detail("2")
+    cache.put_detail("2", previous)
+    replies["2"] = [NO_RESULT]
+    replies["72"] = [alternate]
+    with pytest.raises((RuntimeError, requests.RequestException, ElementTree.ParseError)):
+        api_client.get_admrule_detail("2", refresh=True, listing=row("2", "현행"))
+    assert calls["72"] >= 1
+    assert cache.get_detail("2") == previous
+    assert not checkpoint.get_processed_serials()
+
+
+@pytest.mark.parametrize("warm_cache", [False, True])
+def test_rule_id_can_find_an_effective_revision_missing_from_both_lists(server, tmp_path, warm_cache):
+    replies, calls, *_ = server
+    if warm_cache:
+        cache.put_detail("2", detail("2", live="Y"))
+        snapshot.write_current_snapshot([row("2", "현행")], history_entries=[])
+    replies["2"] = [detail("2")]
+    newer = detail("3", live="Y").replace(b">73<", b">72<").replace(b"19950501", b"19950502")
+    replies["72"] = replies["3"] = [newer]
+    fetch_cache.refresh(published_repo=tmp_path, workers=1, verify_current=warm_cache, skip_quota_check=True)
+    assert calls["72"] == calls["3"] == 1
+    assert cache.get_detail("3") == newer
+    assert cache.get_detail("2") == detail("2")
+    selection = snapshot.load_current_snapshot()
+    assert selection["rules"] == {"72": "3"}
+    assert selection["conflicts"] == [{"id": "72", "listed_serial": "2", "serial": "3",
+                                       "reason": "older_current_list_revision"}]
+
+
+@pytest.mark.parametrize("fault", ["different-body", "future-issue", "future-effective", "repeal", "no-date", "nul", "old-id"])
+def test_rule_id_discovery_requires_independent_serial_confirmation(server, tmp_path, fault):
+    replies, *_ = server
+    cache.put_detail("2", detail("2", live="Y"))
+    previous = snapshot.write_current_snapshot([row("2", "현행")], history_entries=[])
+    replies["2"] = [detail("2")]
+    newer = detail("3", live="Y").replace(b">73<", b">72<").replace(b"19950501", b"19950502")
+    if fault == "future-issue":
+        newer = newer.replace(b"19950502", b"20991231")
+    elif fault == "future-effective":
+        newer = newer.replace("시행일자>19950502".encode(), "시행일자>20991231".encode())
+    elif fault == "repeal":
+        newer = newer.replace(b"200401", b"200404")
+    elif fault == "no-date":
+        newer = newer.replace("시행일자>19950502".encode(), "시행일자>".encode())
+    elif fault == "nul":
+        newer = newer.replace("CDATA[서식".encode(), b"CDATA[\0")
+    elif fault == "old-id":
+        cache.put_detail("3", detail("3"))
+    replies["72"] = [newer]
+    replies["3"] = [newer.replace("본문".encode(), "다른 본문".encode()) if fault == "different-body" else newer]
+    with pytest.raises(api_client.SourceChanged):
+        fetch_cache.refresh(published_repo=tmp_path, workers=1, verify_current=True, skip_quota_check=True)
+    assert snapshot.load_current_snapshot() == previous
+    assert cache.get_detail("3") == (detail("3") if fault == "old-id" else None)
+
+
+def test_daily_import_commits_a_confirmed_successor_once(server, tmp_path, monkeypatch):
+    replies, _, history, current, _ = server
+    history[:] = current
+    monkeypatch.setattr(update, "fetch_all_current", fetch_cache.fetch_all_current)
+    replies["2"] = [detail("2")]
+    newer = detail("3", live="Y").replace(b">73<", b">72<").replace(b"19950501", b"19950502")
+    replies["72"] = replies["3"] = [newer]
+    repo = tmp_path / "published"
+    subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                    "commit", "--allow-empty", "-qm", "initial"], check=True)
+    assert update.run(repo=repo, workers=1, commit=True)["committed"] == 2
+    assert update._committed_serials(repo) == {"2", "3"}
+    snapshot.require_current_snapshot(repo, snapshot.load_current_snapshot())
+    assert update.run(repo=repo, workers=1, commit=True)["committed"] == 0

@@ -61,10 +61,12 @@ to repair locally. This differs from NUL bytes inside an otherwise available ann
 
 The collector handles an explicit no-match XML response separately.
 It waits and requests the same serial again. A valid second response follows the normal validation and cache path.
-Two explicit no-matches never replace XML or mark a serial as processed.
-If either inventory still lists the revision, the collector reads both lists again and forces a live check of any disputed serial still present.
-It waits 30 seconds before restarting and allows one further restart after 90 seconds for a different missing revision.
-Repeated disagreement for the same serial stops collection before replacing the snapshot or archiving XML.
+After two explicit no-matches for a listed serial, the collector can query the [detail API](https://open.law.go.kr/LSO/openApi/guideResult.do?htmlName=admrulInfoGuide) by rule ID (`LID`).
+It accepts only a current detail with content, the requested serial, the same rule ID and issue date, and matching issue metadata from the listing.
+A different revision cannot populate the requested serial's cache or checkpoint.
+If either inventory still lists an unresolved revision, the collector reads both lists again and forces a live check of each disputed serial still present.
+It waits 30 seconds before restarting and allows one further restart after 30 minutes for a repeated missing serial or 90 seconds for a different one.
+Persistent disagreement stops collection before replacing the snapshot or archiving XML.
 Transport errors, malformed responses, and unexpected serials cannot confirm withdrawal.
 
 `import_admrules.py` writes revisions in `발령일자`, `행정규칙일련번호`, path order.
@@ -96,12 +98,16 @@ Only repeated explicit no-matches for an unlisted candidate can add `live_detail
 Daily updates check the unfiltered history before accepting such exclusions outside the publication window.
 It preserves cached XML and publication history and retries the excluded detail on later runs.
 This exclusion does not establish legal repeal.
-A no-result response for a listed current rule still stops the update.
+An unresolved no-match for a listed current rule still stops the update after retries.
 API errors or unexpected response roots stop this recheck without replacing the selection.
 `conflicts` records selected rows whose detail still says `N` without a confirmed repeal.
 The selection follows the API classification. It does not infer legal validity from an effective date alone.
 If the current list selects an older revision than the history list, previous snapshot, or published tree, the pipeline rechecks the competing details before saving a snapshot.
 A unique live current revision can replace the listed revision once its effective date has arrived.
+When the sole listed detail says `N` and there is no known later candidate, a run with the published repository also checks `LID`.
+A successor missing from both inventories must have a later issue date, an effective date reached in Korea, current status `Y`, and content.
+The serial lookup (`ID`) must return identical XML. A conflicting cached identity, an unverified NUL repair or an ambiguous response stops the selection.
+The daily import includes newly confirmed current serials even when the inventories lag behind.
 A newer revision that explicitly returns no result remains in cached history and is recorded in `excluded`.
 If every later candidate returns that response, the sole current listing has the same priority as it would on a fresh runner.
 Its live detail must still match the ID and serial. A live `N` is recorded as `current_list_detail_disagreement`.
@@ -137,7 +143,7 @@ If a selected ID differs from its cached detail, the pipeline refreshes that det
 If the refreshed ID still differs, the pipeline stops before it saves the selection.
 Before publication, daily updates compare each selected cached document with the published document.
 If the text differs, the document is missing or the list shows changed issue metadata, they fetch the selected detail again, including cached `Y` records.
-The daily and full collectors discard inconsistent list pages and restart from page one after 30, 90 and 180 seconds at most. They allow one separate immediate restart if a current detail disappears or two detail observations conflict. Persistent inconsistencies stop the run. The previous selection supplies the original ID even if an attempted refresh has already changed its XML.
+The daily and full collectors discard inconsistent list pages and restart from page one after 30, 90 and 180 seconds at most. They allow one separate immediate restart for conflicting detail observations. Persistent inconsistencies stop the run. The previous selection supplies the original ID even if an attempted refresh has already changed its XML.
 A failed fetch or identity mismatch stops the update before publication.
 A lost body stops the update if the published document previously contained text or original document attachments.
 The update reports the additional published-body detail checks as `snapshot_refetched`.

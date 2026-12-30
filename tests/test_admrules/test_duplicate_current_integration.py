@@ -153,6 +153,8 @@ def test_unresolved_duplicates_preserve_snapshot_and_tree(tmp_path, monkeypatch,
     last_serial = rows[-1].findtext("행정규칙일련번호")
 
     def broken(url, params):
+        if failure == "no_result" and "LID" in params:
+            return SimpleNamespace(content="<Law>일치하는 행정규칙이 없습니다</Law>".encode())
         response = request(url, params)
         if "ID" not in params:
             return response
@@ -207,3 +209,22 @@ def test_unresolved_duplicates_preserve_snapshot_and_tree(tmp_path, monkeypatch,
     assert snapshot.load_current_snapshot()["rules"] == {"2088530": serial}
     if entrypoint == "update":
         assert validate_current_snapshot(repo, path) == []
+
+
+def test_duplicate_current_probe_can_recover_the_same_listed_serial(duplicate_source, monkeypatch):
+    source, _ = duplicate_source
+    serial = "2100000286966"
+    raw = (source / f"{serial}.xml").read_bytes()
+    request = api_client._request
+
+    def briefly_unavailable(url, params):
+        if params.get("ID") == serial:
+            return SimpleNamespace(content="<Law>일치하는 행정규칙이 없습니다.</Law>".encode())
+        if params.get("LID") == "2088530":
+            return SimpleNamespace(content=raw)
+        return request(url, params)
+
+    monkeypatch.setattr(api_client, "_request", briefly_unavailable)
+    fetch_cache.refresh(workers=1, skip_quota_check=True)
+    assert snapshot.load_current_snapshot()["rules"] == {"2088530": serial}
+    assert cache.get_detail(serial) == raw
