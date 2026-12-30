@@ -305,7 +305,8 @@ def test_daily_rechecks_older_snapshot_selection(tmp_path, monkeypatch, scenario
 
 
 @pytest.mark.parametrize("entrypoint", ["update", "fetch_cache"])
-def test_withdrawn_later_revision_does_not_override_current_list(tmp_path, monkeypatch, entrypoint):
+@pytest.mark.parametrize("alternate", ["none", "replacement", "withdrawn"])
+def test_withdrawn_later_revision_does_not_override_current_list(tmp_path, monkeypatch, entrypoint, alternate):
     """Replay the 58424 source transition observed on December 16 and 17."""
     from types import SimpleNamespace
 
@@ -326,18 +327,48 @@ def test_withdrawn_later_revision_does_not_override_current_list(tmp_path, monke
     responses = {
         listed: detail(listed, issue="20260608", status="N"),
         withdrawn: "<Law>일치하는 행정규칙이 없습니다.</Law>".encode(),
-        replacement: detail(replacement, issue="20261207"),
+        replacement: detail(replacement, issue="20261207", effective="20261207"),
     }
-    monkeypatch.setattr(api_client, "_request", lambda url, params: SimpleNamespace(content=responses[params["ID"]]))
+    lid = {"none": responses[withdrawn], "replacement": responses[replacement],
+           "withdrawn": detail(withdrawn, issue="20261207", effective="20261207")}[alternate]
+    monkeypatch.setattr(api_client, "_request", lambda url, params: SimpleNamespace(
+        content=lid if params.get("LID") == "123" else responses[params["ID"]],
+    ))
+    monkeypatch.setattr(api_client, "sleep", lambda _: None)
     rows = [source_row(listed)]
     monkeypatch.setattr(fetch_cache, "fetch_all_current", lambda **kw: rows)
     monkeypatch.setattr(update, "fetch_all_current", lambda **kw: rows)
 
+    def run():
+        if entrypoint == "update":
+            return update.run(repo=repo, workers=1, commit=True)
+        return fetch_cache.refresh(published_repo=repo, workers=1)
+
+    if alternate == "withdrawn":
+        with pytest.raises(api_client.SourceChanged):
+            run()
+        assert cache.get_detail(withdrawn) == issued
+        assert snapshot.load_current_snapshot()["rules"] == {"123": withdrawn}
+        assert weekend.git(repo, "rev-parse", "HEAD") == base
+        return
+
+    if alternate == "replacement":
+        run()
+        selection = snapshot.load_current_snapshot()
+        assert selection["rules"] == {"123": replacement}
+        assert selection["excluded"] == [{"id": "123", "serial": withdrawn, "reason": "live_detail_no_result"}]
+        assert cache.get_detail(withdrawn) == issued
+        assert cache.get_detail(replacement) == responses[replacement]
+        if entrypoint == "update":
+            assert weekend.git(repo, "rev-parse", "HEAD^") == base
+            assert run()["committed"] == 0
+        return
+
     if entrypoint == "update":
         with pytest.raises(snapshot.RebuildRequired):
-            update.run(repo=repo, workers=1, commit=True)
+            run()
     else:
-        fetch_cache.refresh(published_repo=repo, workers=1)
+        run()
         assert (cache.CACHE_DIR / "retired" / f"{withdrawn}.xml").read_bytes() == issued
     selection = snapshot.load_current_snapshot()
     assert selection["rules"] == {"123": listed}

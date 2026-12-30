@@ -1,6 +1,8 @@
 """Daily law publication must also see rows absent from current-law search."""
 
+import hashlib
 import subprocess
+from datetime import datetime
 from types import SimpleNamespace
 
 import pytest
@@ -27,6 +29,12 @@ def _page(total, *rows):
 
 @pytest.fixture(autouse=True)
 def _isolate(tmp_path, monkeypatch):
+    class Today(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 12, 30, tzinfo=tz)
+
+    monkeypatch.setattr(update, "datetime", Today)
     monkeypatch.setattr(api_client, "ensure_headroom", lambda **kw: None)
     monkeypatch.setattr(api_client, "record_requests", lambda *a, **kw: None)
     monkeypatch.setattr(cache, "CACHE_DIR", tmp_path / "cache")
@@ -75,14 +83,6 @@ def test_published_title_does_not_pull_old_spellings_into_daily_history(tmp_path
 
 
 def test_daily_recovers_future_and_history_only_laws(tmp_path, monkeypatch):
-    from datetime import datetime
-
-    class Today(datetime):
-        @classmethod
-        def now(cls, tz=None):
-            return cls(2026, 12, 26, tzinfo=tz)
-
-    monkeypatch.setattr(update, "datetime", Today)
     repo = tmp_path / "repo"
     repo.mkdir()
     for args in (["init", "-q", "-b", "main"], ["config", "user.name", "Test"],
@@ -98,9 +98,10 @@ def test_daily_recovers_future_and_history_only_laws(tmp_path, monkeypatch):
             (3, "102", "연혁", "2026.4.1"), (4, "103", "연혁", "2011.1.1")]
     monkeypatch.setattr(api_client, "_request", lambda url, params: _page(len(rows), *rows))
 
-    def detail(mst):
+    def detail(mst, *, live=False):
         day = next(day for _, s, _, day in rows if mst == s)
-        return {"metadata": {"법령명한글": f"법령{mst}", "법령구분": "법률", "법령MST": mst, "법령ID": mst,
+        return {"raw_xml": b"<raw/>",
+                "metadata": {"법령명한글": f"법령{mst}", "법령구분": "법률", "법령MST": mst, "법령ID": mst, "공포번호": "1",
                              "공포일자": api_client._parse_dot_date(day), "시행일자": "20300101"}}
 
     monkeypatch.setattr(update, "get_law_detail", detail)
@@ -118,7 +119,7 @@ def test_daily_recovers_future_and_history_only_laws(tmp_path, monkeypatch):
         update.update(check_full_list=True)
 
 
-def _joint_law(monkeypatch, tmp_path, *, numbers="00810,00842", kinds="농림축산식품부령,해양수산부령"):
+def _daily_laws(monkeypatch, tmp_path, *, numbers="00810,00842", kinds="농림축산식품부령,해양수산부령", ordinary=False):
     repo = tmp_path / "repo"
     subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True)
     for args in (["config", "user.name", "Test"], ["config", "user.email", "test@example.invalid"],
@@ -129,26 +130,37 @@ def _joint_law(monkeypatch, tmp_path, *, numbers="00810,00842", kinds="농림축
     monkeypatch.setattr(update, "LAW_API_KEY", "test")
     monkeypatch.setattr(update, "search_laws", lambda **kw: {"totalCnt": 0, "laws": []})
     name = "농수산물 품질관리법 시행규칙"
-    html = "총<strong>2</strong>건"
-    for index, (mst, kind, number, status) in enumerate([
+    rows = [("293659", "해양수산부령", "00842", "현행")] if ordinary else [
         ("293659", "해양수산부령,", "00842,", "현행"),
         ("293725", kinds, numbers, "연혁"),
-    ], 1):
+    ]
+    html = f"총<strong>{len(rows)}</strong>건"
+    xml = {}
+    for index, (mst, kind, number, status) in enumerate(rows, 1):
         fields = (index, f'<a href="?MST={mst}">{name}</a>', "농림축산식품부,해양수산부", "일부개정",
                   kind, f"제 {number}호", "2026.12.29", "2026.12.29", status)
         html += "<tr>" + "".join(f"<td>{v}</td>" for v in fields) + "</tr>"
         joint = ("<공동부령><공동부령구분>해양수산부령</공동부령구분><공포번호>00842</공포번호></공동부령>"
                  if mst == "293725" else "")
         primary, ministry = ("00810", "농림축산식품부령") if joint else ("00842", "해양수산부령")
-        cache.put_detail(mst, (
+        xml[mst] = (
             f"<법령><기본정보><법령ID>006972</법령ID><법령명_한글>{name}</법령명_한글>"
             f"<법종구분>{ministry}</법종구분><공포일자>20261229</공포일자><공포번호>{primary}</공포번호>"
             f"<시행일자>20261229</시행일자><공동부령정보>{joint}</공동부령정보></기본정보>"
             f"<조문><조문단위><조문번호>1</조문번호><조문여부>조문</조문여부>"
             f"<조문내용>제1조 본문 {mst}</조문내용></조문단위></조문></법령>"
-        ).encode())
-    monkeypatch.setattr(api_client, "_request", lambda url, params: SimpleNamespace(text=html))
-    return repo
+        ).encode()
+        cache.put_detail(mst, xml[mst].replace("본문".encode(), b"stale"))
+    calls = []
+
+    def request(url, params, **kwargs):
+        if params["target"] == "lsHistory":
+            return SimpleNamespace(text=html)
+        calls.append(params["MST"])
+        return SimpleNamespace(content=xml[params["MST"]])
+
+    monkeypatch.setattr(api_client, "_request", request)
+    return repo, xml, calls
 
 
 @pytest.mark.parametrize("numbers,kinds", [
@@ -156,7 +168,7 @@ def _joint_law(monkeypatch, tmp_path, *, numbers="00810,00842", kinds="농림축
     ("842,810", "해양수산부령,농림축산식품부령"),
 ])
 def test_joint_orders_follow_primary_xml_number_and_preserve_history(tmp_path, monkeypatch, numbers, kinds):
-    repo = _joint_law(monkeypatch, tmp_path, numbers=numbers, kinds=kinds)
+    repo, xml, calls = _daily_laws(monkeypatch, tmp_path, numbers=numbers, kinds=kinds)
     assert update.update(check_full_list=True) == 2
     path = "kr/농수산물품질관리법/시행규칙.md"
     for ref, mst, number in [("HEAD~1", "293725", "00810"), ("HEAD", "293659", "00842")]:
@@ -165,11 +177,81 @@ def test_joint_orders_follow_primary_xml_number_and_preserve_history(tmp_path, m
     rows = cache.get_history("농수산물 품질관리법 시행규칙")
     assert {row["법령일련번호"]: row["공포번호"] for row in rows} == {"293725": numbers, "293659": "00842,"}
     assert update.update(check_full_list=True) == 0
+    assert sorted(calls) == sorted(xml)
+    # Restore a runner's stale copy of an earlier issuance of the same law.
+    cache.put_detail("293725", xml["293725"].replace("본문".encode(), b"stale"))
+    assert update.update(check_full_list=True) == 0
+    assert calls[2:] == ["293725"]
+    assert cache.get_detail("293725") == xml["293725"]
 
 
 @pytest.mark.parametrize("numbers", ["00842,00810", "00810,99999", "00810,", "00810,,00842", "00810,00842,00842"])
 def test_joint_order_must_match_every_ministry_number_pair(tmp_path, monkeypatch, numbers):
-    _joint_law(monkeypatch, tmp_path, numbers=numbers)
+    _daily_laws(monkeypatch, tmp_path, numbers=numbers)
     with pytest.raises(RuntimeError, match="293725"):
         update.update(check_full_list=True)
     assert "293725" not in update._committed_msts()
+    assert b"stale" in cache.get_detail("293725")
+
+
+def test_publication_checks_live_xml_before_replacing_cache(tmp_path, monkeypatch):
+    repo, xml, calls = _daily_laws(monkeypatch, tmp_path, ordinary=True)
+    mst = "293659"
+    previous = cache.get_detail(mst)
+    assert update.update(check_full_list=True) == 1
+    assert calls == [mst]
+    assert cache.get_detail(mst) == xml[mst]
+    archive = cache.CACHE_DIR / "superseded" / "laws" / mst / (hashlib.sha256(previous).hexdigest() + ".xml")
+    assert archive.read_bytes() == previous
+    assert "본문 293659" in (repo / "kr/농수산물품질관리법/시행규칙.md").read_text()
+    assert update.update(check_full_list=True) == 0
+    assert calls == [mst]
+
+
+@pytest.mark.parametrize("bad", [
+    lambda raw: b"<broken",
+    lambda raw: raw.replace("<기본정보>".encode(), "<기본정보><법령일련번호>123</법령일련번호>".encode()),
+    lambda raw: raw.replace(b"006972", b"006971"),
+    lambda raw: raw.replace(b"20261229", b"20261228"),
+    lambda raw: raw.replace(b"00842", b"00843"),
+    lambda raw: raw.split("<조문>".encode())[0] + "</법령>".encode(),
+])
+def test_does_not_publish_or_cache_invalid_live_response(tmp_path, monkeypatch, bad):
+    repo, xml, _ = _daily_laws(monkeypatch, tmp_path, ordinary=True)
+    previous = cache.get_detail("293659")
+    xml["293659"] = bad(xml["293659"])
+    with pytest.raises(RuntimeError, match="293659"):
+        update.update(check_full_list=True)
+    assert cache.get_detail("293659") == previous
+    assert not update._committed_msts()
+    assert not (repo / "kr").exists()
+
+
+def test_cache_only_backfill_keeps_unlisted_source(tmp_path, monkeypatch):
+    _, _, calls = _daily_laws(monkeypatch, tmp_path, ordinary=True)
+    previous = cache.get_detail("293659")
+    monkeypatch.setattr(update, "fetch_history_inventory", dict)
+    record = SimpleNamespace(mst="293659", law_name="농수산물 품질관리법 시행규칙", amendment="일부개정",
+                             law_type="해양수산부령", promulgation_date="20261229", promulgation_number="00842")
+    monkeypatch.setattr(update, "audit_history_vs_git", lambda **kw: SimpleNamespace(
+        missing_in_git_with_valid_detail=[record],
+    ))
+    assert update.update(check_full_list=True, backfill_missing_from_cache=True) == 1
+    assert calls == []
+    assert cache.get_detail("293659") == previous
+
+
+def test_published_cache_recovery_requires_exact_git_content(tmp_path, monkeypatch, caplog):
+    repo, xml, calls = _daily_laws(monkeypatch, tmp_path, ordinary=True)
+    mst = "293659"
+    previous = cache.get_detail(mst)
+    assert update.update(check_full_list=True) == 1
+    cache.put_detail(mst, previous)
+    xml[mst] = xml[mst].replace("본문".encode(), b"different")
+    assert update.update(check_full_list=True, days=0) == 0
+    assert calls == [mst]
+    assert update.update(check_full_list=True) == 0
+    assert calls == [mst, mst]
+    assert "293659" in caplog.text
+    assert cache.get_detail(mst) == previous
+    assert not subprocess.check_output(["git", "status", "--porcelain"], cwd=repo)

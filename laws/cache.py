@@ -9,6 +9,7 @@ import json
 import logging
 import os
 from pathlib import Path
+from xml.etree import ElementTree
 
 from .config import CACHE_ROOT
 from core.atomic_io import atomic_write_bytes, atomic_write_text
@@ -49,6 +50,24 @@ def put_detail(mst_id: str, content: bytes) -> None:
     path = _detail_path(str(mst_id))
     path.parent.mkdir(parents=True, exist_ok=True)
     atomic_write_bytes(path, content)
+
+
+def put_verified_detail(mst_id: str, law_id: str, content: bytes) -> None:
+    """Keep the previous response outside the active detail inventory."""
+    previous = get_detail(mst_id)
+    if previous == content:
+        return
+    if previous:
+        try:
+            previous_id = ElementTree.fromstring(previous).findtext("기본정보/법령ID")
+        except ElementTree.ParseError:
+            previous_id = None
+        if previous_id and previous_id != law_id:
+            raise RuntimeError(f"Law ID changed for MST={mst_id}: {previous_id} -> {law_id}")
+        archive = CACHE_DIR / "superseded" / "laws" / mst_id / (hashlib.sha256(previous).hexdigest() + ".xml")
+        archive.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_bytes(archive, previous)
+    put_detail(mst_id, content)
 
 
 def list_cached_msts() -> list[str]:

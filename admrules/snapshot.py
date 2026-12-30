@@ -225,8 +225,7 @@ def write_current_snapshot(entries: list[dict], history_entries: list[dict] | No
         raw, metadata = _selected_detail(identity, serial)
         if metadata.get("현행여부") == "N":
             # The current and history lists can both lag behind the detail service.
-            alternative = (_confirmed_successor(identity, metadata, observed_on)
-                           if repo is not None and identity not in later else None)
+            alternative = _confirmed_successor(identity, metadata, observed_on, missing) if repo is not None else None
             if alternative:
                 conflicts.append({"id": identity, "serial": alternative, "listed_serial": serial,
                                   "reason": "older_current_list_revision"})
@@ -314,7 +313,7 @@ def _resolve_later_revisions(identity: str, listing: dict, candidates: set[str],
     # Withdrawn XML on a persistent runner cannot veto the sole live listing.
     # An available later detail marked N is still a competing observation.
     if single_listing and not current and unavailable == len(candidates):
-        logger.warning("Using sole current listing %s/%s despite detail N; all newer details returned no result",
+        logger.warning("Sole current listing %s/%s has detail N; all newer details returned no result",
                        identity, listed)
         return listed
     if len(current) != 1:
@@ -322,7 +321,7 @@ def _resolve_later_revisions(identity: str, listing: dict, candidates: set[str],
     return current[0]
 
 
-def _confirmed_successor(identity: str, listed: dict, observed_on: date) -> str | None:
+def _confirmed_successor(identity: str, listed: dict, observed_on: date, missing: set[str]) -> str | None:
     """An unlisted successor needs independent, identical ID and LID responses."""
     from .api_client import _live_detail, current_detail_by_id
     from .import_admrules import metadata_from_raw
@@ -334,7 +333,7 @@ def _confirmed_successor(identity: str, listed: dict, observed_on: date) -> str 
     serial = meta["행정규칙일련번호"]
     issued = _source_date(listed, "발령일자")
     cached = cache.get_detail(serial)
-    if (b"\0" in raw or not issued or not _source_date(meta, "시행일자")
+    if (serial in missing or b"\0" in raw or not issued or not _source_date(meta, "시행일자")
             or (cached and metadata_from_raw(cached)["행정규칙ID"] != identity)
             or not _is_later_revision(meta, issued, observed_on)
             or _live_detail(serial, expected_id=identity) != raw):

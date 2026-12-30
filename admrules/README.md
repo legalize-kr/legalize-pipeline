@@ -104,7 +104,8 @@ API errors or unexpected response roots stop this recheck without replacing the 
 The selection follows the API classification. It does not infer legal validity from an effective date alone.
 If the current list selects an older revision than the history list, previous snapshot, or published tree, the pipeline rechecks the competing details before saving a snapshot.
 A unique live current revision can replace the listed revision once its effective date has arrived.
-When the sole listed detail says `N` and there is no known later candidate, a run with the published repository also checks `LID`.
+When the sole listed detail says `N`, a run with the published repository checks `LID` if there are no later candidates or all of them explicitly returned no result.
+If `LID` names a serial that just returned no result, the collector restarts the source check before making a selection.
 A successor missing from both inventories must have a later issue date, an effective date reached in Korea, current status `Y`, and content.
 The serial lookup (`ID`) must return identical XML. A conflicting cached identity, an unverified NUL repair or an ambiguous response stops the selection.
 The daily import includes newly confirmed current serials even when the inventories lag behind.

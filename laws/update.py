@@ -218,10 +218,21 @@ def _append_missing_cache_history_msts(
     return added
 
 
-def _joint_order_detail(listed: dict) -> dict:
-    """Match the full set of ministry/number pairs before sorting by the XML primary."""
+def _listed_detail(listed: dict, *, live: bool) -> dict:
+    """Check an issuance against lsHistory before sorting or caching it."""
     mst = listed["법령일련번호"]
-    detail = get_law_detail(mst)
+    detail = get_law_detail(mst, live=live)
+    meta = detail["metadata"]
+    if (not meta.get("법령ID") or meta["공포일자"] != listed["공포일자"]
+            or normalize_history_law_name(meta["법령명한글"]) != normalize_history_law_name(listed["법령명한글"])):
+        raise RuntimeError(f"Law detail does not match the listed issuance for MST={mst}")
+    if "," not in listed["법령구분"] and "," not in listed["공포번호"]:
+        if (meta["법령구분"] != listed["법령구분"] or not meta["공포번호"]
+                or meta["공포번호"].lstrip("0") != listed["공포번호"].lstrip("0")):
+            raise RuntimeError(f"Law detail does not match the listed issuance for MST={mst}")
+        return detail
+
+    # Match the full set of ministry/number pairs, then sort by the XML primary.
     basic = ElementTree.fromstring(detail["raw_xml"]).find("기본정보")
     kinds = [kind.strip() for kind in listed["법령구분"].split(",")]
     numbers = [number.strip() for number in listed["공포번호"].split(",")]
@@ -238,6 +249,55 @@ def _joint_order_detail(listed: dict) -> dict:
                 and sorted((k, int(n)) for k, n in zip(kinds, numbers)) == sorted((k, int(n)) for k, n in pairs)):
             return detail
     raise RuntimeError(f"Joint order does not match the listed issuance for MST={mst}")
+
+
+def _publication_blob(detail: dict, listed: dict) -> str:
+    detail["metadata"]["제개정구분"] = listed["제개정구분명"]
+    return subprocess.check_output(
+        ["git", "hash-object", "--stdin"], cwd=KR_DIR.parent, input=law_to_markdown(detail).encode(),
+    ).decode().strip()
+
+
+def _restore_recent_cache(recent: dict[str, dict], since: str) -> set[str]:
+    """After a rebuild, restore only XML that reproduces the published revision."""
+    if not recent:
+        return set()
+    # Historical backfills can separate two recent issuances of the same law.
+    log = subprocess.check_output([
+        "git", "log", "HEAD", f"--since-as-filter={format_date(since)}T00:00:00+09:00",
+        "--raw", "--no-renames", "--no-abbrev", "--format=%x1e%B%x00",
+    ], cwd=KR_DIR.parent, text=True)
+    review = set(recent)
+    restored = 0
+    for record in log.split("\x1e")[1:]:
+        message, changes = record.split("\0", 1)
+        match = re.search(r"^법령MST: ([0-9]+)$", message, re.MULTILINE)
+        if not match or match[1] not in review:
+            continue
+        mst = match[1]
+        blobs = re.findall(r"^:[0-7]+ 100644 [0-9a-f]+ ([0-9a-f]+) [AM]\t", changes, re.MULTILINE)
+        if len(blobs) != 1:
+            continue
+        listed = recent[mst]
+        try:
+            if cache.get_detail(mst) and _publication_blob(get_law_detail(mst), listed) == blobs[0]:
+                review.remove(mst)
+                continue
+        except (ElementTree.ParseError, ValueError, RuntimeError):
+            pass
+        try:
+            live = _listed_detail(listed, live=True)
+            if _publication_blob(live, listed) != blobs[0]:
+                raise RuntimeError("Live detail differs from Git")
+            cache.put_verified_detail(mst, live["metadata"]["법령ID"], live["raw_xml"])
+        except (ElementTree.ParseError, ValueError, RuntimeError, OSError) as exc:
+            logger.warning("Keeping previous cache for published MST=%s (%s)", mst, type(exc).__name__)
+            continue
+        review.remove(mst)
+        restored += 1
+        logger.info("Restored published detail MST=%s from verified live XML", mst)
+    logger.info("Recent law cache: published=%d restored=%d review=%d", len(recent), restored, len(review))
+    return review
 
 
 def update(
@@ -318,6 +378,11 @@ def update(
             archived = {s for s in archived if titles[s] not in new_titles}
         required = inventory.keys() - archived
         all_laws = [inventory[s] for s in required - committed_msts()]
+        cache_review = set()
+        if not dry_run and not law_type_filter:
+            cache_review = _restore_recent_cache({
+                s: inventory[s] for s in recent & committed_msts() if inventory[s]["공포일자"] >= fallback_since
+            }, fallback_since)
         logger.info("Law inventory: listed=%d archived=%d selected=%d", len(inventory), len(archived), len(all_laws))
 
     # lsHistory augmentation: lawSearch.do omits 타법개정 MSTs (whose 제개정구분 is
@@ -400,7 +465,7 @@ def update(
             mst = law["법령일련번호"]
             listed = inventory.get(mst)
             if listed and ("," in listed["공포번호"] or "," in listed["법령구분"]):
-                joint_details[mst] = _joint_order_detail(listed)
+                joint_details[mst] = _listed_detail(listed, live=not dry_run)
 
     def sort_key(law: dict):
         mst = law["법령일련번호"]
@@ -446,16 +511,12 @@ def update(
                 )
                 continue
 
-            detail = joint_details.get(mst) or get_law_detail(mst)
+            listed = inventory.get(mst) if check_full_list else None
+            detail = joint_details.get(mst)
+            if not detail:
+                detail = _listed_detail(listed, live=not dry_run) if listed else get_law_detail(mst)
             meta = detail["metadata"]
             law_type = meta.get("법령구분", "")
-            if check_full_list and mst in inventory:
-                listed = inventory[mst]
-                if (not meta.get("법령ID") or meta["공포일자"] != listed["공포일자"]
-                        or (mst not in joint_details and meta.get("공포번호")
-                            and meta["공포번호"].lstrip("0") != listed["공포번호"].lstrip("0"))
-                        or normalize_history_law_name(meta["법령명한글"]) != normalize_history_law_name(listed["법령명한글"])):
-                    raise RuntimeError(f"Law detail does not match the listed issuance for MST={mst}")
 
             if law_type_filter and law_type_filter != law_type:
                 continue
@@ -465,13 +526,16 @@ def update(
             meta["제개정구분"] = law.get("제개정구분명", meta.get("제개정구분", ""))
             if not meta.get("공포번호"):
                 meta["공포번호"] = law.get("공포번호", "")
+            content = None
             if not dry_run and law_id:
                 existing = (paths_by_id.get(law_id) if paths_by_id is not None
                             else _find_existing_path_for_law_id(fetched_name, law_type, law_id))
                 if existing:
                     require_monotonic_revision(existing, meta, mst)
-                if check_full_list and mst in inventory:
-                    retain_history_entry(inventory[mst])
+                if listed:
+                    content = law_to_markdown(detail)
+                    cache.put_verified_detail(mst, law_id, detail["raw_xml"])
+                    retain_history_entry(listed)
             file_path, extra_commit_paths = _resolve_write_path_for_law(
                 fetched_name,
                 law_type,
@@ -487,7 +551,8 @@ def update(
                 logger.info(f"  [{i}/{len(new_laws)}] [DRY-RUN] MST={mst} {prom_date} {fetched_name} -> {file_path}")
                 continue
 
-            content = law_to_markdown(detail)
+            if content is None:
+                content = law_to_markdown(detail)
             abs_path.parent.mkdir(parents=True, exist_ok=True)
             abs_path.write_text(content, encoding="utf-8")
 
@@ -542,7 +607,10 @@ def update(
         missing = required - published
         report_revision_coverage("Law revision", {
             "listed": len(inventory), "recent": len(recent), "archived": len(archived),
-            "review": report_rebuild_review("Law", {"Archived revisions with a published title": review & archived}),
+            "review": report_rebuild_review("Law", {
+                "Archived revisions with a published title": review & archived,
+                "Published revisions with unconfirmed cache content": cache_review,
+            }),
             "required": len(required), "covered": len(required & published),
             "committed": committed, "errors": errors, "missing": len(missing),
         })

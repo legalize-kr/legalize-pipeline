@@ -186,10 +186,11 @@ def get_law_detail(
     mst_id: str | int,
     *,
     max_retries: int = MAX_RETRIES,
+    live: bool = False,
 ) -> dict:
     """Fetch full law text and metadata by MST ID.
 
-    Returns dict with metadata fields and 조문 (articles) list.
+    Live reads bypass both cache operations until the publisher verifies the XML.
     """
     params = {
         "target": "law",
@@ -197,11 +198,14 @@ def get_law_detail(
         "type": "XML",
     }
 
-    cached = cache.get_detail(str(mst_id))
+    cached = None if live else cache.get_detail(str(mst_id))
     if cached:
         logger.debug(f"Cache hit: detail MST={mst_id}")
         raw = cached
     else:
+        if live:
+            ensure_headroom(expected_requests=1, corpus="laws")
+            record_requests(1, corpus="laws")
         resp = _request(
             f"{LAW_API_BASE}/lawService.do",
             params,
@@ -211,6 +215,8 @@ def get_law_detail(
 
     root = ElementTree.fromstring(raw)
     _raise_if_api_error(root, f"MST {mst_id}")
+    if live and (root.tag != "법령" or root.findtext("기본정보/법령일련번호", str(mst_id)) != str(mst_id)):
+        raise RuntimeError(f"Unexpected law response for MST={mst_id}")
 
     # Parse metadata
     metadata = {
@@ -261,7 +267,7 @@ def get_law_detail(
         })
 
     # Cache raw XML after successful parse (skip error responses)
-    if not cached:
+    if not cached and not live:
         cache.put_detail(str(mst_id), raw)
 
     return {
