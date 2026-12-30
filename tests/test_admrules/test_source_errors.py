@@ -294,7 +294,30 @@ def test_rule_id_can_find_an_effective_revision_missing_from_both_lists(server, 
                                        "reason": "older_current_list_revision"}]
 
 
-@pytest.mark.parametrize("fault", ["different-body", "future-issue", "future-effective", "repeal", "no-date", "nul", "old-id"])
+@pytest.mark.parametrize("in_history", [False, True])
+def test_confirmed_future_detail_keeps_the_current_list_selection(server, tmp_path, in_history):
+    replies, calls, history, current, _ = server
+    history[:] = current
+    if in_history:
+        history.append({**row("3"), "행정규칙ID": "72", "발령일자": "19950502", "시행일자": "20991231"})
+    cache.put_detail("2", detail("2", live="Y"))
+    snapshot.write_current_snapshot(current, history_entries=current)
+    replies["2"] = [detail("2")]
+    future = detail("3", live="Y").replace(b">73<", b">72<").replace(b"19950501", b"19950502")
+    future = future.replace("시행일자>19950502".encode(), "시행일자>20991231".encode())
+    replies["72"] = replies["3"] = [future]
+
+    fetch_cache.refresh(published_repo=tmp_path, workers=1, verify_current=True, skip_quota_check=True)
+
+    assert calls["72"] == 1 and calls["3"] == 1 + int(in_history)
+    selection = snapshot.load_current_snapshot()
+    assert selection["rules"] == {"72": "2"}
+    assert selection["conflicts"] == [{"id": "72", "serial": "2", "reason": "current_list_detail_disagreement"}]
+    assert cache.get_detail("2") == detail("2")
+    assert cache.get_detail("3") == (future if in_history else None)
+
+
+@pytest.mark.parametrize("fault", ["different-body", "future-issue", "future-mismatch", "repeal", "no-date", "nul", "old-id"])
 def test_rule_id_discovery_requires_independent_serial_confirmation(server, tmp_path, fault):
     replies, *_ = server
     cache.put_detail("2", detail("2", live="Y"))
@@ -303,7 +326,7 @@ def test_rule_id_discovery_requires_independent_serial_confirmation(server, tmp_
     newer = detail("3", live="Y").replace(b">73<", b">72<").replace(b"19950501", b"19950502")
     if fault == "future-issue":
         newer = newer.replace(b"19950502", b"20991231")
-    elif fault == "future-effective":
+    elif fault == "future-mismatch":
         newer = newer.replace("시행일자>19950502".encode(), "시행일자>20991231".encode())
     elif fault == "repeal":
         newer = newer.replace(b"200401", b"200404")
@@ -314,7 +337,8 @@ def test_rule_id_discovery_requires_independent_serial_confirmation(server, tmp_
     elif fault == "old-id":
         cache.put_detail("3", detail("3"))
     replies["72"] = [newer]
-    replies["3"] = [newer.replace("본문".encode(), "다른 본문".encode()) if fault == "different-body" else newer]
+    mismatch = fault in {"different-body", "future-mismatch"}
+    replies["3"] = [newer.replace("본문".encode(), "다른 본문".encode()) if mismatch else newer]
     with pytest.raises(api_client.SourceChanged):
         fetch_cache.refresh(published_repo=tmp_path, workers=1, verify_current=True, skip_quota_check=True)
     assert snapshot.load_current_snapshot() == previous

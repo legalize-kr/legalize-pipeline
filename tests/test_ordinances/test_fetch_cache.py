@@ -299,7 +299,8 @@ def test_cached_refresh_does_not_accept_allowlisted_fetch_failure(monkeypatch, u
     assert len(failures) == 1
 
 
-def test_fetch_details_records_history_no_result_xml(monkeypatch):
+def test_fetch_details_records_history_no_result_xml(tmp_path, monkeypatch):
+    monkeypatch.setattr(fetch_cache.cache, "CACHE_DIR", tmp_path)
     no_results = []
 
     def raise_no_result(ordinance_id, mst="", on_request_attempt=None):

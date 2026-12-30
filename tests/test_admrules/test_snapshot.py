@@ -342,7 +342,7 @@ def test_withdrawn_later_revision_does_not_override_current_list(tmp_path, monke
     def run():
         if entrypoint == "update":
             return update.run(repo=repo, workers=1, commit=True)
-        return fetch_cache.refresh(published_repo=repo, workers=1)
+        return fetch_cache.refresh(published_repo=repo, workers=1, skip_quota_check=True)
 
     if alternate == "withdrawn":
         with pytest.raises(api_client.SourceChanged):

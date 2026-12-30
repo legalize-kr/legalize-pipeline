@@ -108,6 +108,10 @@ When the sole listed detail says `N`, a run with the published repository checks
 If `LID` names a serial that just returned no result, the collector restarts the source check before making a selection.
 A successor missing from both inventories must have a later issue date, an effective date reached in Korea, current status `Y`, and content.
 The serial lookup (`ID`) must return identical XML. A conflicting cached identity, an unverified NUL repair or an ambiguous response stops the selection.
+When both detail lookups mark an already issued revision `Y` before its effective date,
+the collector keeps the sole current listing and records `current_list_detail_disagreement`.
+It logs the confirmed serial and effective date. A future revision enters history through
+the regular inventories, never through this current-selection fallback.
 The daily import includes newly confirmed current serials even when the inventories lag behind.
 A newer revision that explicitly returns no result remains in cached history and is recorded in `excluded`.
 If every later candidate returns that response, the sole current listing has the same priority as it would on a fresh runner.

@@ -263,12 +263,14 @@ def _listed_repeal(entry: dict) -> bool:
                                "제개정구분코드": entry.get("제개정구분코드", "")})
 
 
-def _is_later_revision(metadata: dict, selected_on: date, observed_on: date) -> bool:
+def _is_later_issue(metadata: dict, selected_on: date, observed_on: date) -> bool:
     issued = _source_date(metadata, "발령일자")
+    return issued is not None and selected_on < issued <= observed_on and not _listed_repeal(metadata)
+
+
+def _is_later_revision(metadata: dict, selected_on: date, observed_on: date) -> bool:
     effective = _source_date(metadata, "시행일자")
-    return (issued is not None and selected_on < issued <= observed_on
-            and (effective is None or effective <= observed_on)
-            and not _listed_repeal(metadata))
+    return _is_later_issue(metadata, selected_on, observed_on) and (effective is None or effective <= observed_on)
 
 
 def _resolve_later_revisions(identity: str, listing: dict, candidates: set[str], selected_on: date,
@@ -332,12 +334,18 @@ def _confirmed_successor(identity: str, listed: dict, observed_on: date, missing
     meta = metadata_from_raw(raw)
     serial = meta["행정규칙일련번호"]
     issued = _source_date(listed, "발령일자")
+    effective = _source_date(meta, "시행일자")
     cached = cache.get_detail(serial)
-    if (serial in missing or b"\0" in raw or not issued or not _source_date(meta, "시행일자")
+    if (serial in missing or b"\0" in raw or not issued or not effective
             or (cached and metadata_from_raw(cached)["행정규칙ID"] != identity)
-            or not _is_later_revision(meta, issued, observed_on)
+            or not _is_later_issue(meta, issued, observed_on)
             or _live_detail(serial, expected_id=identity) != raw):
         raise SourceChanged(f"Unconfirmed current admrule successor: {identity}/{serial}")
+    if effective > observed_on:
+        # LID can flag a future issue Y before the current list switches.
+        logger.warning("Both lookups confirm admrule %s/%s effective %s. Keeping listed revision %s.",
+                       identity, serial, effective, listed["행정규칙일련번호"])
+        return None
     cache.put_detail(serial, raw)
     logger.warning("Both detail lookups confirm unlisted current admrule %s/%s", identity, serial)
     return serial
