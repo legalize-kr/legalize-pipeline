@@ -242,10 +242,15 @@ def run(
                 i for i in scheduled_rechecks(unpublished & no_result_ids)
                 if i not in cached or parse_precedent_xml(cache.get_detail(i)) is None
             }
+            # Another runner can publish a decision this cache still marks as unavailable.
+            conflicts = existing & listed & no_result_ids
+            if conflicts:
+                logger.info("Rechecking published precedents marked unavailable: %s", ", ".join(sorted(conflicts)))
+                retry_ids.update(conflicts)
         # A manually verified recovery need not wait for its next rotation.
         retry_ids.update(requested_ids & unpublished)
         unavailable -= retry_ids
-        inventory = [{"판례일련번호": i, "_source": "inventory"} for i in unpublished - unavailable]
+        inventory = [{"판례일련번호": i, "_source": "inventory"} for i in (unpublished - unavailable) | retry_ids]
         logger.info("Full precedent inventory: listed=%d unpublished=%d unavailable=%d",
                     len(listed), len(unpublished), len(unavailable))
 
@@ -287,6 +292,9 @@ def run(
             unavailable.discard(prec_id)
             if prec_id in no_result_ids:
                 restored.add(prec_id)
+                if check_full_list and prec_id in existing and not from_date_search:
+                    # Repair the cache only. A negative marker is not a request to rewrite history.
+                    continue
 
             path = get_precedent_path(parsed)
             path = _resolve_output_path(path, parsed, output_dir)

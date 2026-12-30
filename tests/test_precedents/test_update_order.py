@@ -324,6 +324,51 @@ def test_daily_recovers_legacy_no_match_xml_during_rotation(tmp_path, monkeypatc
     assert update_mod.cache.get_detail(serial) == _valid_prec_xml(serial)
 
 
+@pytest.mark.parametrize("response", ["restored", "no_match", "wrong_id"])
+def test_recheck_published_negative_cache_without_republishing_history(tmp_path, monkeypatch, response):
+    from types import SimpleNamespace
+
+    from precedents import api_client
+
+    monkeypatch.setattr(update_mod.cache, "PREC_CACHE_DIR", tmp_path / "cache")
+    monkeypatch.setattr(update_mod, "_collect_recent_ids", lambda days: [])
+    monkeypatch.setattr(update_mod, "fetch_all_ids", lambda **kwargs: ["101", "102"])
+    monkeypatch.setattr(update_mod, "scheduled_rechecks", lambda ids: set())
+    monkeypatch.setattr(update_mod, "record_requests", lambda *a, **kw: None)
+    monkeypatch.setattr(update_mod, "commit_precedent", lambda *a, **kw: pytest.fail("unexpected publish"))
+    published = tmp_path / "published.md"
+    published.write_text("---\n판례일련번호: '101'\n---\n정정된 본문")
+    before = published.read_bytes()
+    for serial in ("101", "102"):
+        update_mod.cache.add_no_result_id(serial)
+    stale = _valid_prec_xml("101").replace("본문".encode(), b"stale")
+    update_mod.cache.put_detail("101", stale)
+    calls = []
+
+    def request(url, params):
+        calls.append(params["ID"])
+        raw = {"restored": _valid_prec_xml("101"), "wrong_id": _valid_prec_xml("103"),
+               "no_match": "<Law>일치하는 판례가 없습니다.</Law>".encode()}[response]
+        return SimpleNamespace(content=raw)
+
+    monkeypatch.setattr(api_client, "_request", request)
+    stats = update_mod.run(output_dir=tmp_path, check_full_list=True, refresh_recent=True)
+    assert calls == ["101"]
+    assert stats["covered"] == stats["retried"] == 1
+    assert stats["committed"] == stats["missing"] == 0
+    assert stats["errors"] == int(response == "wrong_id")
+    assert stats["restored"] == int(response == "restored")
+    assert published.read_bytes() == before
+    if response == "restored":
+        assert update_mod.cache.get_detail("101") == _valid_prec_xml("101")
+        assert update_mod.cache.load_no_result_ids() == {"102"}
+        update_mod.run(output_dir=tmp_path, check_full_list=True, refresh_recent=True)
+        assert calls == ["101"]
+    else:
+        assert update_mod.cache.get_detail("101") == stale
+        assert update_mod.cache.load_no_result_ids() == {"101", "102"}
+
+
 def test_manual_retry_bypasses_old_no_matches_without_widening_the_window(tmp_path, monkeypatch):
     from types import SimpleNamespace
 
