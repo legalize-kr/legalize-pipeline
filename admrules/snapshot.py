@@ -152,23 +152,34 @@ def write_current_snapshot(entries: list[dict], history_entries: list[dict] | No
         if identity not in latest or key > latest[identity][0]:
             latest[identity] = (key, serial)
 
-    # nw=1 also carries earlier issues that take effect after the listed revision.
-    # Check both details even when the daily issue window misses the activation.
+    # nw=1 can still label an activated issue as historical, even when it
+    # has no listed predecessor. The daily issue window may miss it entirely.
     delayed = {}
+    unlisted = {}
+    absent = {(identity, serial) for identity, (_, serial) in latest.items()}
     for entry in entries:
         identity = entry.get("행정규칙ID")
-        if identity not in rules or entry.get("현행연혁구분") != "연혁" or _listed_repeal(entry):
+        if not identity or entry.get("현행연혁구분") != "연혁" or _listed_repeal(entry):
             continue
-        listed = grouped[identity][rules[identity]]
         issued = _source_date(entry, "발령일자")
         effective = _source_date(entry, "시행일자")
-        listed_effective = _source_date(listed, "시행일자")
         serial = entry.get("행정규칙일련번호", "")
-        if (serial.isascii() and serial.isdecimal() and serial not in grouped[identity]
-                and issued and selected_dates[identity] and issued < selected_dates[identity] <= observed_on
-                and listed_effective and effective and listed_effective < effective <= observed_on):
+        if not (serial.isascii() and serial.isdecimal() and issued and effective):
+            continue
+        if issued > observed_on or effective > observed_on:
+            # A cached Y alone cannot promote an upcoming history row.
+            absent.discard((identity, serial))
+            continue
+        if identity not in seen:
+            unlisted[identity, serial] = entry
+            continue
+        if identity not in rules or serial in grouped[identity]:
+            continue
+        listed_effective = _source_date(grouped[identity][rules[identity]], "시행일자")
+        if (selected_dates[identity] and selected_dates[identity] <= observed_on
+                and listed_effective and listed_effective < effective):
             later.setdefault(identity, set()).add(serial)
-            delayed.setdefault(identity, {})[serial] = (issued, effective)
+            delayed.setdefault(identity, {})[serial] = entry
 
     # nw=1 can list a repeal outside the daily issue window alongside its predecessor.
     repeals = {}
@@ -206,15 +217,17 @@ def write_current_snapshot(entries: list[dict], history_entries: list[dict] | No
         raise RuntimeError("Empty current admrule selection")
 
     supplemental = []
-    for identity, (_, serial) in sorted(latest.items()):
-        raw = cache.get_detail(serial)
-        if not raw:
-            continue
-        metadata = metadata_from_raw(raw)
-        if admrule_identity(metadata) == identity and (metadata.get("현행여부") != "Y" or is_repeal_revision(metadata)):
-            continue
+    for identity, serial in sorted(absent | unlisted.keys()):
+        activation = unlisted.get((identity, serial))
+        if not activation:
+            raw = cache.get_detail(serial)
+            if not raw:
+                continue
+            metadata = metadata_from_raw(raw)
+            if admrule_identity(metadata) == identity and (metadata.get("현행여부") != "Y" or is_repeal_revision(metadata)):
+                continue
         try:
-            raw = get_admrule_detail(serial, refresh=True)
+            raw = _activation_detail(activation) if activation else get_admrule_detail(serial, refresh=True)
         except NoResultError:
             excluded.append({"id": identity, "serial": serial, "reason": "live_detail_no_result"})
             logger.warning("Current list omits admrule %s/%s and live detail has no result. The pipeline preserves cached history.", identity, serial)
@@ -231,6 +244,8 @@ def write_current_snapshot(entries: list[dict], history_entries: list[dict] | No
         if live_identity != identity or metadata["행정규칙일련번호"] != serial:
             raise SourceChanged(f"Supplemental admrule identity mismatch: {identity}/{serial}")
         if metadata.get("현행여부") == "Y" and not is_repeal_revision(metadata):
+            if identity in rules:
+                raise SourceChanged(f"Ambiguous supplemental admrule: {identity}")
             rules[identity] = serial
             supplemental.append({"id": identity, "serial": serial, "reason": "live_detail_current_but_absent_from_current_list"})
         else:
@@ -311,10 +326,28 @@ def _is_later_revision(metadata: dict, selected_on: date, observed_on: date) -> 
     return _is_later_issue(metadata, selected_on, observed_on) and (effective is None or effective <= observed_on)
 
 
+def _activation_detail(entry: dict) -> bytes:
+    """Check an inventory activation before replacing the cached issuance."""
+    from .api_client import _detail_response, _matches_issuance, current_detail_by_id
+    from .import_admrules import metadata_from_raw
+
+    identity, serial = entry["행정규칙ID"], entry["행정규칙일련번호"]
+    raw, root = _detail_response("ID", serial)
+    status = root.findtext(".//현행여부")
+    if (root.findtext(".//행정규칙ID") != identity or root.findtext(".//행정규칙일련번호") != serial
+            or status not in {"Y", "N"} or b"\0" in raw or not _matches_issuance(root, entry)
+            or is_repeal_revision(metadata_from_raw(raw))):
+        raise SourceChanged(f"Admrule activation differs from listing: {identity}/{serial}")
+    if status == "Y" and current_detail_by_id(identity) != raw:
+        raise SourceChanged(f"Unconfirmed admrule activation: {identity}/{serial}")
+    cache.put_detail(serial, raw)
+    return raw
+
+
 def _resolve_later_revisions(identity: str, listing: dict, candidates: set[str], selected_on: date,
                              observed_on: date, excluded: list[dict], *, single_listing: bool,
-                             repeals: dict[str, tuple[date, date]], delayed: dict[str, tuple[date, date]]) -> str | None:
-    from .api_client import NoResultError, current_detail_by_id, get_admrule_detail
+                             repeals: dict[str, tuple[date, date]], delayed: dict[str, dict]) -> str | None:
+    from .api_client import NoResultError, get_admrule_detail
     from .import_admrules import metadata_from_raw
 
     listed = listing["행정규칙일련번호"]
@@ -322,7 +355,10 @@ def _resolve_later_revisions(identity: str, listing: dict, candidates: set[str],
     unavailable = 0
     for serial in [listed, *sorted(candidates)]:
         try:
-            raw = get_admrule_detail(serial, refresh=True, listing=listing if serial == listed else None)
+            if serial in delayed:
+                raw = _activation_detail(delayed[serial])
+            else:
+                raw = get_admrule_detail(serial, refresh=True, listing=listing if serial == listed else None)
         except NoResultError:
             if serial == listed or serial in repeals:
                 raise
@@ -345,12 +381,7 @@ def _resolve_later_revisions(identity: str, listing: dict, candidates: set[str],
         ):
             raise SourceChanged(f"Current admrule dates differ from listing: {identity}/{serial}")
         if serial in delayed:
-            dates = (_source_date(metadata, "발령일자"), _source_date(metadata, "시행일자"))
-            if b"\0" in raw or is_repeal_revision(metadata) or dates != delayed[serial]:
-                raise SourceChanged(f"Admrule activation differs from listing: {identity}/{serial}")
             if status == "Y":
-                if current_detail_by_id(identity) != raw:
-                    raise SourceChanged(f"Unconfirmed admrule activation: {identity}/{serial}")
                 current.append(serial)
             continue
         if serial in repeals:

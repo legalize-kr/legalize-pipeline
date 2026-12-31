@@ -69,7 +69,8 @@ def test_repeal_reenact_writes_body(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("entrypoint", ["full", "daily"])
-def test_earlier_issue_taking_effect_later_preserves_publication_order(tmp_path, monkeypatch, entrypoint):
+@pytest.mark.parametrize("issued", ["20240319", "20241225"])
+def test_later_activation_preserves_publication_order(tmp_path, monkeypatch, entrypoint, issued):
     from types import SimpleNamespace
 
     from admrules import api_client, weekend
@@ -78,13 +79,15 @@ def test_earlier_issue_taking_effect_later_preserves_publication_order(tmp_path,
     repo = tmp_path / "published"
     init_repo(repo)
     weekend.git(repo, "commit", "--allow-empty", "-m", "initial commit")
-    cache.put_detail("1", detail("1", issue="20240319", effective="20241231", status="N"))
     cache.put_detail("2", detail("2", issue="20241224", effective="20241230"))
-    assert import_from_cache(repo, commit=True)["committed"] == 2
-    before = weekend.git(repo, "rev-parse", "HEAD")
     rows = [source_row("2", 발령일자="20241224", 시행일자="20241230"),
-            source_row("1", 현행연혁구분="연혁", 발령일자="20240319", 시행일자="20241231")]
-    live = {"1": detail("1", issue="20240319", effective="20241231"),
+            source_row("1", 현행연혁구분="연혁", 발령일자=issued, 시행일자="20241231")]
+    snapshot.write_current_snapshot(rows[:1], history_entries=[])
+    cache.put_detail("1", detail("1", issue=issued, effective="20241231", status="N"))
+    assert import_from_cache(repo, commit=True)["committed"] == 2
+    snapshot.reconcile_current_snapshot(repo, commit=True)
+    before = weekend.git(repo, "rev-parse", "HEAD")
+    live = {"1": detail("1", issue=issued, effective="20241231"),
             "2": detail("2", issue="20241224", effective="20241230", status="N")}
     calls = []
 
@@ -108,6 +111,60 @@ def test_earlier_issue_taking_effect_later_preserves_publication_order(tmp_path,
     weekend.build_candidate(repo, candidate, {"1", "2"})
     assert weekend.read_history(candidate) == weekend.read_history(repo)
     assert validate_current_snapshot(candidate, cache.CACHE_DIR / snapshot.SNAPSHOT_NAME) == []
+
+
+@pytest.mark.parametrize("mode", ["daily", "cache", "not_current", "future", "mismatch", "wrong_issue", "invalid_xml"])
+def test_activation_without_a_current_listing(tmp_path, monkeypatch, mode):
+    from types import SimpleNamespace
+    from xml.etree import ElementTree
+
+    from admrules import api_client
+
+    monkeypatch.setattr(cache, "CACHE_DIR", tmp_path / "cache")
+    monkeypatch.setattr(api_client, "sleep", lambda *_: None)
+    cache.put_detail("1", detail("1"))
+    assert import_from_cache(tmp_path / "out", serials=["1"])["written"] == 1
+    effective = "20990101" if mode == "future" else "20250101"
+    row = source_row("2", 행정규칙ID="456", 현행연혁구분="연혁", 발령일자="20241001", 시행일자=effective)
+    prior = detail("2", issue="20241001", effective=effective, status="N").replace(b">123<", b">456<")
+    live = prior if mode == "not_current" else prior.replace(b">N<", b">Y<")
+    snapshot.write_current_snapshot([source_row("1")], history_entries=[])
+    cache.put_detail("2", live if mode == "future" else prior)
+    path = cache.CACHE_DIR / snapshot.SNAPSHOT_NAME
+    original = path.read_bytes()
+    calls = []
+
+    def request(url, params):
+        calls.append(params.get("ID") or params["LID"])
+        if mode == "wrong_issue":
+            return SimpleNamespace(content=live.replace(b"20241001", b"20241002"))
+        if "LID" in params and mode == "mismatch":
+            return SimpleNamespace(content=live.replace(b">2<", b">3<"))
+        if "LID" in params and mode == "invalid_xml":
+            return SimpleNamespace(content=b"<AdmRulService>" + b"\n" * 1351 + b"  \x01")
+        return SimpleNamespace(content=live)
+
+    monkeypatch.setattr(api_client, "_request", request)
+    rows = [source_row("1"), row]
+    if mode in ("mismatch", "wrong_issue", "invalid_xml"):
+        with pytest.raises(ElementTree.ParseError if mode == "invalid_xml" else api_client.SourceChanged):
+            snapshot.write_current_snapshot(rows, history_entries=[])
+        assert path.read_bytes() == original and cache.get_detail("2") == prior
+        return
+    if mode in ("cache", "future"):
+        monkeypatch.setattr(fetch_cache, "fetch_all_current", lambda **kwargs: rows)
+        fetch_cache.refresh(workers=1, skip_quota_check=True)
+    else:
+        monkeypatch.setattr(update, "fetch_all_current", lambda **kw: [] if "date_range" in kw else rows)
+        update.run(repo=tmp_path / "out", workers=1)
+    selection = snapshot.load_current_snapshot()
+    if mode in ("future", "not_current"):
+        assert selection["rules"] == {"123": "1"}
+        assert calls == ([] if mode == "future" else ["2"])
+    else:
+        assert selection["rules"] == {"123": "1", "456": "2"}
+        assert selection["supplemental"][0]["id"] == "456"
+        assert calls == ["2", "456"] and cache.get_detail("2") == live
 
 
 @pytest.mark.parametrize("entrypoint", ["full", "daily"])
