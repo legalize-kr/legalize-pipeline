@@ -258,12 +258,12 @@ def _listed_current_detail(serial_no: str, listing: dict | None, *, no_match: bo
     if raw is None:
         return None
     root = parse_detail(raw)
-    if not _matches_issuance(root, listing):
-        return None
     if root.findtext(".//행정규칙일련번호") != serial_no:
-        # Only a snapshot recheck can verify a reissue. Never substitute its XML here.
+        # Only a snapshot recheck can verify a replacement. Never substitute its XML here.
         if no_match and listing.get("현행연혁구분") == "현행":
             raise NoResultError(f"Different serial for listed admrule ID={serial_no}", {serial_no}, replacement=raw)
+        return None
+    if not _matches_issuance(root, listing):
         return None
     logger.warning("Recovered listed admrule ID=%s via LID=%s", serial_no, listing["행정규칙ID"])
     return raw

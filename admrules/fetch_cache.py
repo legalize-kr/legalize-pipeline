@@ -24,6 +24,7 @@ from .api_client import (
 )
 from .config import ADMRULE_TYPES, CONCURRENT_WORKERS, VALID_ADMRULE_TYPES
 from .git_engine import committed_serials
+from .snapshot import current_rechecks
 
 logger = logging.getLogger(__name__)
 
@@ -281,8 +282,9 @@ def refresh(*, published_repo: Path | None = None, workers: int = CONCURRENT_WOR
         required = missing | unpublished | (listed & (_recheck or set()))
         ensure_headroom(expected_requests=len(required) + len(current), corpus="admrules")
     source_errors = {}
+    deferred = current_rechecks(current, published, _recheck)
     counter = fetch_details(entries + current, workers=workers, limit=limit, refresh_current=full_run,
-                            unpublished=unpublished, recheck=_recheck,
+                            unpublished=unpublished, recheck=(_recheck or set()) - deferred,
                             source_errors=source_errors if published is not None else None)
     cached, fetched, errors = counter.snapshot()
     unresolved = _verify_source_errors(source_errors, entries, current, unpublished) if source_errors and not errors else []
@@ -296,7 +298,7 @@ def refresh(*, published_repo: Path | None = None, workers: int = CONCURRENT_WOR
             recover_published_details(published - listed)
         selection = write_current_snapshot(current, history_entries=entries, repo=published_repo, workers=workers,
                                            verify_current=verify_current, unresolved_history=unresolved,
-                                           published_serials=published)
+                                           published_serials=published, recheck_serials=deferred)
         if unresolved:
             checkpoint.mark_details_unresolved(set(source_errors))
         active = listed | set(selection["rules"].values())

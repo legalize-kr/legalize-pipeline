@@ -546,6 +546,115 @@ def test_unconfirmed_reissue_preserves_previous_snapshot(server, tmp_path, fault
     assert cache.get_detail("3") == (detail("3") if fault == "other-cache" else None)
 
 
+def _restored_rule(server):
+    replies, _, history, current, published = server
+    listed = detail("2", live="Y").replace("<현행여부>".encode(), "<생성일자>20230605</생성일자><현행여부>".encode())
+    earlier = (listed.replace(b">2<", b">1<").replace(b">31<", b">27<").replace(b"19950501", b"19940103")
+               .replace(b"20230605", b"20010611").replace(b">Y<", b">N<"))
+    restored = earlier.replace(b"20010611", b"20240131").replace(b">N<", b">Y<")
+    current[0]["생성일자"] = "20230605"
+    history[0].update({"행정규칙ID": "72", "행정규칙명": "규칙 2", "발령일자": "19940103", "시행일자": "19940103", "발령번호": "27"})
+    published.add("1")
+    cache.put_detail("2", listed)
+    cache.put_detail("1", earlier)
+    replies["2"] = [NO_RESULT]
+    replies["72"] = replies["1"] = replies["규칙 2"] = [restored]
+    return listed, earlier, restored
+
+
+def test_restored_earlier_issue_rechecks_all_three_lookups_and_keeps_both_events(server, tmp_path, monkeypatch):
+    listed, earlier, restored = _restored_rule(server)
+    replies, calls, history, current, published = server
+    repo = tmp_path / "published"
+    subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                    "commit", "--allow-empty", "-qm", "initial"], check=True)
+    assert update.import_from_cache(repo, commit=True, serials=["1", "2"])["committed"] == 2
+    before = snapshot.write_current_snapshot(current, history_entries=history)
+    snapshot.require_current_snapshot(repo, before)
+    fetch_cache.refresh(published_repo=repo, workers=1, verify_current=True, skip_quota_check=True)
+    selected = snapshot.load_current_snapshot()
+    assert selected["rules"] == {"72": "1"}
+    assert selected["conflicts"] == [{"id": "72", "listed_serial": "2", "serial": "1",
+                                      "reason": "restored_current_revision"}]
+    assert calls == {"2": 2, "72": 1, "1": 1, "규칙 2": 1}
+    assert cache.get_detail("1") == restored and cache.get_detail("2") == listed
+    archive = cache.CACHE_DIR / "superseded" / "1" / f"{hashlib.sha256(earlier).hexdigest()}.xml"
+    assert archive.read_bytes() == earlier
+    # A transient empty LID response during the daily update must trigger a live recheck.
+    replies["72"] = [restored, NO_RESULT, restored]
+    monkeypatch.setattr(update, "fetch_all_current", lambda **kw: [] if kw.get("date_range") else current)
+    with pytest.raises(snapshot.RebuildRequired):
+        update.run(repo=repo, workers=1, commit=True)
+    assert update._committed_serials(repo) == published
+    snapshot.require_current_snapshot(repo, before)
+    assert snapshot.load_current_snapshot() == selected and calls["규칙 2"] == 2
+    assert calls["2"] == 6 and calls["72"] == 3
+    replies["2"] = [listed]
+    assert update.run(repo=repo, workers=1, commit=True)["committed"] == 0
+    assert snapshot.load_current_snapshot()["rules"] == {"72": "2"}
+    assert snapshot.load_current_snapshot()["conflicts"] == []
+
+
+def test_restored_earlier_issue_can_be_confirmed_after_a_list_restart(server, tmp_path):
+    _, _, restored = _restored_rule(server)
+    replies, calls, _, _, _ = server
+    replies["72"] = [NO_RESULT, restored]
+    fetch_cache.refresh(published_repo=tmp_path, workers=1, verify_current=True, skip_quota_check=True)
+    assert snapshot.load_current_snapshot()["rules"] == {"72": "1"}
+    assert calls == {"2": 4, "72": 2, "1": 1, "규칙 2": 1}
+
+
+@pytest.mark.parametrize("fault", [
+    "unpublished", "stale", "future", "missing-date", "different-id", "title-lookup", "serial-lookup",
+    "body-change", "repeal", "already-current", "no-proof", "agency", "unknown-status", "malformed",
+    "missing-title", "bad-archive", "changed-list", "ambiguous-flag", "missing-listed-date",
+])
+def test_unverified_earlier_issue_cannot_replace_a_listed_revision(server, tmp_path, fault):
+    listed, earlier, restored = _restored_rule(server)
+    replies, _, history, current, published = server
+    if fault == "unpublished":
+        published.remove("1")
+        history.pop(0)
+    if fault in {"stale", "future", "missing-date"}:
+        restored = restored.replace(b"20240131", {"stale": b"20230501", "future": b"20990101", "missing-date": b""}[fault])
+    if fault == "changed-list":
+        current[0]["생성일자"] = "20230301"
+    if fault == "missing-listed-date":
+        current[0].pop("생성일자")
+    if fault == "ambiguous-flag":
+        earlier, restored = (v.replace("<현행여부>".encode(), "<현행여부>N</현행여부><현행여부>".encode())
+                             for v in (earlier, restored))
+    if fault == "body-change":
+        restored = restored.replace("본문".encode(), "변경".encode())
+    if fault in {"repeal", "agency", "different-id"}:
+        a, b = {"repeal": ("200401", "200404"), "agency": ("국무총리", "교육부"), "different-id": (">72<", ">73<")}[fault]
+        earlier, restored = (v.replace(a.encode(), b.encode()) for v in (earlier, restored))
+        if fault == "different-id":
+            history[0]["행정규칙ID"] = "73"
+    if fault in {"already-current", "unknown-status", "no-proof"}:
+        earlier = restored if fault == "no-proof" else earlier.replace(b">N<", b">Y<" if fault == "already-current" else b">?<")
+    if fault == "malformed":
+        replies["2"] = [b"<AdmRulService>"]
+    if fault == "bad-archive":
+        archive = cache.CACHE_DIR / "superseded" / "1"
+        archive.mkdir(parents=True)
+        (archive / "wrong.xml").write_bytes(earlier)
+        earlier = restored
+    cache.put_detail("1", earlier)
+    replies["72"] = [restored]
+    replies["1"] = [restored + (b" " if fault == "serial-lookup" else b"")]
+    replies["규칙 2"] = [restored + (b" " if fault == "title-lookup" else b"")]
+    if fault == "missing-title":
+        replies["규칙 2"] = [NO_RESULT]
+    before = snapshot.write_current_snapshot(current, history_entries=history)
+    with pytest.raises(ElementTree.ParseError if fault == "malformed" else api_client.SourceChanged):
+        fetch_cache.refresh(published_repo=tmp_path, workers=1, verify_current=True, skip_quota_check=True)
+    assert snapshot.load_current_snapshot() == before
+    assert cache.get_detail("1") == earlier and cache.get_detail("2") == listed
+    assert (cache.CACHE_DIR / "superseded").exists() == (fault == "bad-archive")
+
+
 @pytest.mark.parametrize("fault", ["unlisted", "mismatch", "another-date", "listed-date", "repeal", "two-current", "future"])
 def test_earlier_issue_cannot_displace_a_listing_without_confirmed_activation(server, tmp_path, fault):
     replies, _, history, current, published = server

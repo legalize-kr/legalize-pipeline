@@ -2,6 +2,7 @@
 
 import hashlib
 import os
+from collections.abc import Iterator
 from pathlib import Path
 
 from core.atomic_io import atomic_write_bytes
@@ -34,6 +35,14 @@ def preserve_superseded(serial_no: str, raw: bytes) -> None:
     archive = CACHE_DIR / "superseded" / serial_no
     archive.mkdir(parents=True, exist_ok=True)
     atomic_write_bytes(archive / f"{hashlib.sha256(raw).hexdigest()}.xml", raw)
+
+
+def superseded_details(serial_no: str) -> Iterator[bytes]:
+    """Read only originals preserved under their content hash."""
+    for path in (CACHE_DIR / "superseded" / serial_no).glob("*.xml"):
+        raw = path.read_bytes()
+        if hashlib.sha256(raw).hexdigest() == path.stem:
+            yield raw
 
 
 def list_cached_serials() -> list[str]:

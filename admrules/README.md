@@ -125,6 +125,20 @@ details. Both dates must have arrived. Conflicting cached bytes, NULs, and XML
 parse errors cannot establish a reissue. Each serial retains its own original XML.
 The snapshot records `reissued_current_revision` and rechecks the selection on
 subsequent runs while the inventories catch up.
+A previously published earlier issue can also become current again while the
+sole current listing still names an unavailable revision. After two explicit
+no-matches, the collector requires identical current XML by rule ID (`LID`),
+serial (`ID`) and title (`LM`). Both issues must be published, with the same
+rule ID, title, agency and type. The earlier issue must have earlier issue
+and effective dates. Its previous XML must match byte for byte except for
+`현행여부` changing from `N` to `Y` and a generation date newer than both
+originals and no later than the observation date. The collector preserves the
+prior bytes under `superseded/` and records `restored_current_revision`.
+It rechecks the original listing and the evidence on later runs. A different
+current tree still requires a separate rebuild. Both issue events remain intact.
+On a list restart the snapshot step retries published current rows so it can
+verify an alternate serial. Unpublished or historical rows still require a
+successful fetch of their own serial.
 An unresolved no-match for a listed current rule still stops the update after retries.
 API errors or unexpected response roots stop this recheck without replacing the selection.
 `conflicts` records selected rows whose detail still says `N` without a confirmed repeal.

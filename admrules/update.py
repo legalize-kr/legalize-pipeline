@@ -15,7 +15,14 @@ from .config import ADMRULE_REPO, CONCURRENT_WORKERS
 from .fetch_cache import fetch_all_current, fetch_details, retry_source_change
 from .git_engine import committed_serials as _committed_serials
 from .import_admrules import import_from_cache
-from .snapshot import RebuildRequired, load_current_snapshot, reconcile_current_snapshot, require_current_snapshot, write_current_snapshot
+from .snapshot import (
+    RebuildRequired,
+    current_rechecks,
+    load_current_snapshot,
+    reconcile_current_snapshot,
+    require_current_snapshot,
+    write_current_snapshot,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -89,7 +96,9 @@ def run(
     committed_serials = _committed_serials(repo) if commit else set()
     import_serials = [serial for serial in current_serials if serial not in committed_serials] if commit else current_serials
     if full_run:
-        fetch_counter = fetch_details(entries + current, workers=workers, refresh_current=True, recheck=_recheck,
+        deferred = current_rechecks(current, committed_serials, _recheck)
+        fetch_counter = fetch_details(entries + current, workers=workers, refresh_current=True,
+                                      recheck=(_recheck or set()) - deferred,
                                       unpublished=set(import_serials) if commit else None)
     else:
         fetch_counter = fetch_details(entries, workers=workers, limit=limit)
@@ -98,7 +107,8 @@ def run(
         raise RuntimeError(f"Incomplete administrative rule update: {fetch_errors} detail failures")
     if full_run:
         selection = write_current_snapshot(current, history_entries=entries, repo=repo, workers=workers,
-                                           read_full_history=fetch_all_current, published_serials=committed_serials)
+                                           read_full_history=fetch_all_current, published_serials=committed_serials,
+                                           recheck_serials=deferred)
     if full_run and commit:
         # Live details can establish a current revision before either list includes it.
         import_serials.extend(sorted(set(selection["rules"].values()) - committed_serials - set(import_serials)))

@@ -21,9 +21,19 @@ SNAPSHOT_NAME = "current_snapshot.json"
 logger = logging.getLogger(__name__)
 
 
+def current_rechecks(entries: list[dict], published: Set[str] | None, failed: Set[str] | None) -> set[str]:
+    """Retry published current details where an alternate serial can be verified."""
+    if not failed or not published:
+        return set()
+    return {row["행정규칙일련번호"] for row in entries
+            if row.get("현행연혁구분") == "현행" and row.get("행정규칙일련번호") in failed
+            and row["행정규칙일련번호"] in published and not _listed_repeal(row)}
+
+
 def write_current_snapshot(entries: list[dict], history_entries: list[dict] | None = None, *,
                            repo: Path | None = None, workers: int = 1, verify_current: bool = False,
                            published_serials: Set[str] | None = None, unresolved_history: list[dict] | None = None,
+                           recheck_serials: Set[str] = frozenset(),
                            read_full_history: Callable[[], list[dict]] | None = None) -> dict:
     """Publish a complete source selection only after all selected XML is available."""
     from .api_client import NoResultError, get_admrule_detail
@@ -33,9 +43,9 @@ def write_current_snapshot(entries: list[dict], history_entries: list[dict] | No
     previous = load_current_snapshot()
     rules = {}
     selected_dates = {}
-    # A serial correction can precede the inventory change on successive runs.
+    # The detail service can lead the inventory on successive runs.
     changed_metadata = {row["id"] for row in (previous or {}).get("conflicts", [])
-                        if row.get("reason") == "reissued_current_revision"}
+                        if row.get("reason") in {"reissued_current_revision", "restored_current_revision"}}
     seen = set()
     excluded = []
     conflicts = []
@@ -87,8 +97,10 @@ def write_current_snapshot(entries: list[dict], history_entries: list[dict] | No
             metadata = metadata_from_raw(raw)
             if admrule_identity(metadata) != identity or metadata["행정규칙일련번호"] != serial:
                 raise SourceChanged(f"Current admrule identity mismatch: {identity}/{serial}")
-        if any(entry.get(key) and str(entry[key]).strip() != metadata[key].strip()
-               for key in ("행정규칙명", "발령번호", "발령일자", "시행일자")):
+        if serial in recheck_serials or any(
+            entry.get(key) and str(entry[key]).strip() != metadata[key].strip()
+            for key in ("행정규칙명", "발령번호", "발령일자", "시행일자")
+        ):
             changed_metadata.add(identity)
         rules[identity] = serial
         selected_dates[identity] = _source_date(metadata, "발령일자")
@@ -240,13 +252,13 @@ def write_current_snapshot(entries: list[dict], history_entries: list[dict] | No
     refreshed = 0
     if repo is not None:
         checked = later.keys() | {entry["id"] for entry in supplemental}
-        refreshed, reissued = _refresh_changed_details(
+        refreshed, replacements = _refresh_changed_details(
             rules, repo, paths, required, workers, checked, changed_metadata, verify_current, grouped,
             published_serials or set(), observed_on,
         )
-        for identity, serial in reissued.items():
+        for identity, (serial, reason) in replacements.items():
             conflicts.append({"id": identity, "listed_serial": rules[identity], "serial": serial,
-                              "reason": "reissued_current_revision"})
+                              "reason": reason})
             rules[identity] = serial
     for identity, serial in rules.items():
         raw, metadata = _selected_detail(identity, serial)
@@ -391,38 +403,94 @@ def _confirmed_successor(identity: str, listed: dict, observed_on: date, missing
     return serial
 
 
-def _confirmed_reissue(listing: dict, replacement: bytes, observed_on: date) -> str | None:
-    """A published serial disappeared but the same issuance is live under another serial."""
-    from .api_client import _live_detail
+def _status_changed(prior: bytes, current: bytes, listed_date: date, observed_on: date) -> bool:
+    """Compare exact source bytes except the status and its generation date."""
+    from xml.etree import ElementTree
+
+    from .detail_xml import parse_detail
+
+    def generated(raw: bytes, flag: str) -> date | None:
+        try:
+            info = parse_detail(raw).find("행정규칙기본정보")
+        except (ElementTree.ParseError, LookupError, ValueError):
+            return None
+        if (info is None or info.findtext("현행여부") != flag
+                or len(info.findall("현행여부")) != 1 or len(info.findall("생성일자")) != 1):
+            return None
+        try:
+            return datetime.strptime(info.findtext("생성일자", ""), "%Y%m%d").date()
+        except ValueError:
+            return None
+
+    before, after = generated(prior, "N"), generated(current, "Y")
+    if not before or not after or not max(before, listed_date) < after <= observed_on:
+        return False
+    # Only the live response is stored. The comparison cannot normalize article text.
+    expected = prior.replace("<현행여부>N</현행여부>".encode(), "<현행여부>Y</현행여부>".encode(), 1)
+    expected = expected.replace(f"<생성일자>{before:%Y%m%d}</생성일자>".encode(),
+                                f"<생성일자>{after:%Y%m%d}</생성일자>".encode(), 1)
+    return expected == current
+
+
+def _confirmed_replacement(listing: dict, replacement: bytes, observed_on: date,
+                           published: Set[str]) -> tuple[str, str] | None:
+    """Confirm a reissue or the live restoration of a previously published issue."""
+    from .api_client import NoResultError, _detail_response, _live_detail
+    from .detail_xml import parse_detail
     from .import_admrules import metadata_from_raw
 
     identity, listed = listing["행정규칙ID"], listing["행정규칙일련번호"]
     original, old = _selected_detail(identity, listed, body_required=True)
     new = metadata_from_raw(replacement)
     serial = new["행정규칙일련번호"]
-    if (b"\0" in original or b"\0" in replacement or int(serial) <= int(listed)
+    if (b"\0" in original or b"\0" in replacement or int(serial) == int(listed)
             or old.get("현행여부") != "Y" or is_repeal_revision(new)
             or old["행정규칙종류"] != new["행정규칙종류"]):
         return None
+    earlier = int(serial) < int(listed)
     for key in ("행정규칙ID", "행정규칙명", "소관부처명", "발령번호", "발령일자", "시행일자", "제개정구분코드"):
         value = listing.get(key, "").strip()
-        if not value or value != old[key].strip() or value != new[key].strip():
+        if not value or value != old[key].strip() or not new[key].strip():
+            return None
+        if (not earlier or key in {"행정규칙ID", "행정규칙명", "소관부처명"}) and value != new[key].strip():
             return None
     for key in ("발령일자", "시행일자"):
-        if not (day := _source_date(new, key)) or day > observed_on:
+        day, previous = _source_date(new, key), _source_date(old, key)
+        if not day or not previous or day > observed_on or (earlier and not day < previous <= observed_on):
             return None
     cached = cache.get_detail(serial)
-    if (cached is not None and cached != replacement) or _live_detail(serial, expected_id=identity) != replacement:
+    if earlier:
+        generated = _source_date(listing, "생성일자")
+        if (serial not in published or not cached or not generated or not old["행정규칙종류"]
+                or parse_detail(original).findtext("행정규칙기본정보/생성일자") != listing["생성일자"]):
+            return None
+        originals = cache.superseded_details(serial) if cached == replacement else [cached]
+        if not any(_status_changed(raw, replacement, generated, observed_on) for raw in originals):
+            return None
+    elif cached is not None and cached != replacement:
         return None
+    try:
+        if _live_detail(serial, expected_id=identity) != replacement:
+            return None
+        if earlier and _detail_response("LM", new["행정규칙명"])[0] != replacement:
+            return None
+    except NoResultError:
+        # The failed listing stays the retry target, never the name or the alternate.
+        return None
+    if earlier and cached != replacement:
+        cache.preserve_superseded(serial, cached)
     cache.put_detail(serial, replacement)
+    if earlier:
+        logger.warning("Verified restored admrule %s/%s while the list still selects %s.", identity, serial, listed)
+        return serial, "restored_current_revision"
     logger.warning("Verified reissued admrule %s/%s under serial %s. Keeping both originals.", identity, listed, serial)
-    return serial
+    return serial, "reissued_current_revision"
 
 
 def _refresh_changed_details(rules: dict, repo: Path, paths: dict[str, str], required: set[str],
                              workers: int, checked: Set[str], changed_metadata: set[str],
                              verify_current: bool, grouped: dict, published: Set[str],
-                             observed_on: date) -> tuple[int, dict[str, str]]:
+                             observed_on: date) -> tuple[int, dict[str, tuple[str, str]]]:
     from .api_client import NoResultError, get_admrule_detail
     from .validate import _frontmatter_and_body
 
@@ -447,7 +515,7 @@ def _refresh_changed_details(rules: dict, repo: Path, paths: dict[str, str], req
         except NoResultError as exc:
             if serial not in published or len(grouped[identity]) != 1 or exc.replacement is None:
                 raise
-            replacement = _confirmed_reissue(listing, exc.replacement, observed_on)
+            replacement = _confirmed_replacement(listing, exc.replacement, observed_on, published)
             if not replacement:
                 raise
             return identity, replacement
@@ -457,15 +525,15 @@ def _refresh_changed_details(rules: dict, repo: Path, paths: dict[str, str], req
 
     if changed:
         logger.info("Rechecking %s selected administrative rules against live details", len(changed))
-    reissued = {}
+    replacements = {}
     with ThreadPoolExecutor(max_workers=workers) as pool:
         for index, result in enumerate(pool.map(refresh, changed), 1):
             if result:
-                identity, serial = result
-                reissued[identity] = serial
+                identity, replacement = result
+                replacements[identity] = replacement
             if index % 1000 == 0:
                 logger.info("Verified %s/%s selected administrative rules", index, len(changed))
-    return len(changed), reissued
+    return len(changed), replacements
 
 
 def load_current_snapshot() -> dict | None:
