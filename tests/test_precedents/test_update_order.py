@@ -136,7 +136,7 @@ def test_run_uses_id_window_without_persisting_probe_no_result(monkeypatch, tmp_
             return _valid_prec_xml("101")
         raise update_mod.NoResultError(prec_id, "missing")
 
-    def commit_stub(path, parsed, *, cwd, skip_dedup=False):
+    def commit_stub(path, parsed, *, cwd, skip_dedup=False, stale_paths=()):
         committed.append((path, skip_dedup))
         return "abc123"
 
@@ -202,7 +202,7 @@ def test_run_refreshes_recent_candidates_and_allows_update_commits(monkeypatch, 
         calls.append((prec_id, refresh))
         return _valid_prec_xml("101")
 
-    def commit_stub(path, parsed, *, cwd, skip_dedup=False):
+    def commit_stub(path, parsed, *, cwd, skip_dedup=False, stale_paths=()):
         committed.append(skip_dedup)
         return "abc123"
 
@@ -588,7 +588,7 @@ def test_refresh_all_refreshes_published_without_polling_legacy_no_match(tmp_pat
         api_calls.append(params["ID"])
         return SimpleNamespace(content=new_xml)
 
-    def commit_stub(path, parsed_doc, *, cwd, skip_dedup=False):
+    def commit_stub(path, parsed_doc, *, cwd, skip_dedup=False, stale_paths=()):
         committed.append(parsed_doc["판례정보일련번호"])
         return "newsha"
 
@@ -672,7 +672,7 @@ def test_concurrent_fetch_preserves_deterministic_commit_order(tmp_path, monkeyp
 
     committed_order = []
 
-    def commit_stub(path, parsed, *, cwd, skip_dedup=False):
+    def commit_stub(path, parsed, *, cwd, skip_dedup=False, stale_paths=()):
         committed_order.append(parsed["판례정보일련번호"])
         return "sha"
 
@@ -737,7 +737,7 @@ def test_resolve_output_path_reuses_existing_suffixed_file_and_avoids_reverse_or
     monkeypatch.setattr(
         update_mod,
         "commit_precedent",
-        lambda path, parsed, *, cwd, skip_dedup=False: committed_paths.append(path) or "sha",
+        lambda path, parsed, *, cwd, skip_dedup=False, stale_paths=(): committed_paths.append(path) or "sha",
     )
 
     stats = update_mod.run(

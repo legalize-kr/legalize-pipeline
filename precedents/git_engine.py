@@ -16,7 +16,8 @@ def _run_git(*args: str, cwd: Path, env: dict | None = None) -> str:
     """Run a git command in the given directory and return stdout."""
     merged_env = {**os.environ, **(env or {})}
     result = subprocess.run(
-        ["git", *args],
+        # Every path is an exact file name: "[2009고합109]_분리.md" must not act as a wildcard.
+        ["git", "--literal-pathspecs", *args],
         cwd=cwd,
         capture_output=True,
         text=True,
@@ -38,6 +39,7 @@ def commit_precedent(
     *,
     cwd: Path,
     skip_dedup: bool = False,
+    stale_paths: list[str] | None = None,
 ) -> str | None:
     """Stage and commit a precedent file with 선고일자 as commit date.
 
@@ -46,6 +48,7 @@ def commit_precedent(
         parsed: Parsed precedent dict (from converter.parse_precedent_xml).
         cwd: Root directory of the precedent-kr repository.
         skip_dedup: Skip duplicate commit check.
+        stale_paths: Earlier paths of this precedent to remove in the same commit.
 
     Returns:
         Commit hash if committed, None if skipped.
@@ -67,9 +70,13 @@ def commit_precedent(
         return None
 
     _run_git("add", file_path, cwd=cwd)
+    if stale_paths:
+        _run_git("rm", "-q", "--", *stale_paths, cwd=cwd)
+        logger.info(f"Replacing {', '.join(stale_paths)} with {file_path}")
+    paths = [file_path, *(stale_paths or [])]
 
     # Check for actual changes
-    status = _run_git("status", "--porcelain", "--", file_path, cwd=cwd)
+    status = _run_git("status", "--porcelain", "--", *paths, cwd=cwd)
     if not status:
         logger.debug(f"No changes for {file_path}, skipping")
         return None
@@ -96,7 +103,7 @@ def commit_precedent(
     _run_git(
         "commit", "-m", message,
         "--author", BOT_AUTHOR,
-        "--", file_path,
+        "--", *paths,
         cwd=cwd, env=env,
     )
 

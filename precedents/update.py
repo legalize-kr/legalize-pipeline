@@ -99,6 +99,31 @@ def _iter_repo_serials(output_dir: Path) -> list[int]:
     return serials
 
 
+def _repo_paths_by_serial(output_dir: Path) -> dict[str, list[str]]:
+    """Map each 판례일련번호 in HEAD to the Markdown files that publish it."""
+    if not (output_dir / ".git").exists():
+        return {}
+    result = subprocess.run(
+        ["git", "grep", "-z", "-n", "^판례일련번호:", "HEAD", "--", "*.md", ":(exclude)README.md"],
+        cwd=output_dir,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.returncode not in (0, 1):
+        raise RuntimeError("Could not read precedent paths from HEAD")
+
+    paths: dict[str, list[str]] = {}
+    for record in result.stdout.split("\n"):
+        # With -z each match is "HEAD:<path>\0<line number>\0<line>".
+        name, _, located = record.partition("\0")
+        number, _, line = located.partition("\0")
+        match = _SERIAL_RE.match(line) if number == "2" else None
+        if match:
+            paths.setdefault(match.group("serial"), []).append(name.removeprefix("HEAD:"))
+    return paths
+
+
 def _max_committed_precedent_id(output_dir: Path) -> int | None:
     serials = _iter_repo_serials(output_dir)
     return max(serials) if serials else None
@@ -323,6 +348,7 @@ def run(
     errors = 0
     no_result = 0
     assigned_paths: dict[str, str] = {}
+    published_paths: dict[str, list[str]] | None = None
     work_items: list[tuple[dict, bool]] = []
 
     for prec_meta in candidates:
@@ -402,6 +428,7 @@ def run(
                         continue
 
                     md = precedent_to_markdown(parsed)
+                    stale_paths: list[str] = []
                     if abs_path.is_file():
                         previous = abs_path.read_text(encoding="utf-8")
                         # Do not republish a decision for a legacy YAML quote alone.
@@ -409,10 +436,20 @@ def run(
                         header = re.sub(r"(?m)^선고일자: '(\d{4}-\d{2}-\d{2})'$", r"선고일자: \1", header)
                         if header + separator + body == md:
                             continue
+                    else:
+                        # A corrected case number, court or date gives a published decision a new path.
+                        if published_paths is None:
+                            published_paths = _repo_paths_by_serial(output_dir)
+                        stale_paths = [
+                            old for old in published_paths.get(prec_id, [])
+                            if old != path and _frontmatter_serial(output_dir / old) == prec_id
+                        ]
                     abs_path.parent.mkdir(parents=True, exist_ok=True)
                     atomic_write_text(abs_path, md)
 
-                    result = commit_precedent(path, parsed, cwd=output_dir, skip_dedup=True)
+                    result = commit_precedent(
+                        path, parsed, cwd=output_dir, skip_dedup=True, stale_paths=stale_paths,
+                    )
                     if result:
                         committed += 1
 
