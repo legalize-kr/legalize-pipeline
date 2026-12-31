@@ -129,15 +129,26 @@ A previously published earlier issue can also become current again while the
 sole current listing still names an unavailable revision. After two explicit
 no-matches, the collector requires identical current XML by rule ID (`LID`),
 serial (`ID`) and title (`LM`). Both issues must be published, with the same
-rule ID, title, agency and type. The earlier issue must have earlier issue
+rule ID, agency and type. Titles must match except for the verified ministry
+prefix change described below. The earlier issue must have earlier issue
 and effective dates. Its previous XML must match byte for byte except for
 `현행여부` changing from `N` to `Y` and a generation date newer than both
 originals and no later than the observation date. A cached `Y` from before the
 listed revision's generation date can miss that entire transition. In that
 case only the generation date may differ, and a complete title search of the
 history must pair the two issuances on the listing's generation date, with
-the earlier one marked historical and the later one current. The collector preserves the
-prior bytes under `superseded/` and records `restored_current_revision`.
+the earlier one marked historical and the later one current.
+
+When only the parenthesized ministry prefix changed, both title searches must
+return the same complete history for the ID. The ministry prefixes must match
+the respective type labels and the current prefix must name the listed agency.
+The cached `Y` must predate the later issuance. The two issues must be consecutive
+at the end of that history, with one current row. The earlier issue's historical
+row must have been generated between the later issue date and its listing date,
+inclusive. The title lookup for the restored XML uses the earlier title.
+
+The collector preserves the prior bytes under `superseded/` and records
+`restored_current_revision`.
 It rechecks the original listing and the evidence on later runs. A different
 current tree still requires a separate rebuild. Both issue events remain intact.
 On a list restart the snapshot step retries published current rows so it can

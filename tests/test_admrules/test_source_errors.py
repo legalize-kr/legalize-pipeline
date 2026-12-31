@@ -654,6 +654,72 @@ def test_restoration_from_a_cache_older_than_the_intervening_issue(server, tmp_p
 
 
 @pytest.mark.parametrize("fault", [
+    None, "title", "agency", "type", "missing", "extra", "generation", "intervening", "stale", "title-lookup",
+    "other-current", "invalid-date", "new-generation", "split-history",
+])
+def test_restoration_after_an_agency_prefix_change(server, tmp_path, monkeypatch, fault):
+    listed, earlier, restored = _restored_rule(server)
+    replies, _, history, current, _ = server
+    title, old_title = "(국무총리) 규칙 2", "(구기관) 규칙 2"
+    if fault == "title":
+        old_title += " 별도"
+    if fault == "agency":
+        title = "(다른기관) 규칙 2"
+    listed = listed.replace("규칙 2".encode(), title.encode()).replace(b"19950501", b"20230601")
+    earlier = earlier.replace("규칙 2".encode(), old_title.encode()).replace(b">N<", b">Y<")
+    restored = restored.replace("규칙 2".encode(), old_title.encode())
+    if fault == "stale":
+        earlier = earlier.replace(b"20010611", b"20230602")
+    current[0].update({"행정규칙명": title, "행정규칙종류": "국무총리훈령", "발령일자": "20230601", "시행일자": "20230601"})
+    history[1] = current[0].copy()
+    history[0].update({"행정규칙명": old_title, "행정규칙종류": "구기관훈령", "생성일자": "20230604"})
+    cache.put_detail("1", earlier)
+    cache.put_detail("2", listed)
+    replies[old_title] = [restored + (b" " if fault == "title-lookup" else b"")]
+    replies["72"] = replies["1"] = [restored]
+    previous = snapshot.write_current_snapshot(current, history_entries=history)
+    queries = []
+
+    def search(*, query, history):
+        assert history
+        queries.append(query)
+        rows = [row.copy() for row in server[2]]
+        rows.append({**rows[0], "행정규칙일련번호": "0", "발령일자": "19910101", "생성일자": "19940104"})
+        if fault == "other-current":
+            rows[-1]["현행연혁구분"] = "현행"
+        if fault == "invalid-date":
+            rows[-1]["발령일자"] = ""
+        if fault == "new-generation":
+            rows[1]["생성일자"] = "20230606"
+        if fault == "split-history" and query == old_title:
+            rows[-1]["발령번호"] = "33"
+        if fault == "type":
+            rows[0]["행정규칙종류"] = "다른기관훈령"
+        if fault == "generation":
+            rows[0]["생성일자"] = "20230531"
+        if fault == "intervening":
+            rows.append({**rows[0], "행정규칙일련번호": "3", "생성일자": "20230603"})
+        if fault == "missing" and query == old_title:
+            rows.pop(1)
+        return {"totalCnt": len(rows) + (fault == "extra" and query == old_title), "admrules": rows}
+
+    monkeypatch.setattr(api_client, "search_admrules", search)
+    if fault:
+        with pytest.raises(api_client.NoResultError):
+            fetch_cache.refresh(published_repo=tmp_path, workers=1, verify_current=True, skip_quota_check=True)
+        assert snapshot.load_current_snapshot() == previous
+        assert cache.get_detail("1") == earlier and cache.get_detail("2") == listed
+        assert not list(cache.superseded_details("1"))
+        return
+    for full in (True, False):
+        fetch_cache.refresh(published_repo=tmp_path, workers=1, verify_current=full, skip_quota_check=True)
+        assert snapshot.load_current_snapshot()["rules"] == {"72": "1"}
+        assert cache.get_detail("1") == restored and cache.get_detail("2") == listed
+        assert list(cache.superseded_details("1")) == [earlier]
+    assert queries == [title, old_title] * 2
+
+
+@pytest.mark.parametrize("fault", [
     "unpublished", "stale", "future", "missing-date", "different-id", "title-lookup", "serial-lookup",
     "body-change", "repeal", "already-current", "no-proof", "agency", "unknown-status", "malformed",
     "missing-title", "bad-archive", "changed-list", "ambiguous-flag", "missing-listed-date",

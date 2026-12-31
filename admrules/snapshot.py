@@ -434,7 +434,7 @@ def _confirmed_successor(identity: str, listed: dict, observed_on: date, missing
 
 
 def _restored_bytes_match(prior: bytes, current: bytes, listed_date: date, observed_on: date,
-                          *, was_current: bool = False) -> bool:
+                          *, current_before: date | None = None) -> bool:
     """Compare exact source bytes except the status and its generation date."""
     from xml.etree import ElementTree
 
@@ -453,14 +453,14 @@ def _restored_bytes_match(prior: bytes, current: bytes, listed_date: date, obser
         except ValueError:
             return None
 
-    before, after = generated(prior, "Y" if was_current else "N"), generated(current, "Y")
+    before, after = generated(prior, "Y" if current_before else "N"), generated(current, "Y")
     if not before or not after or not max(before, listed_date) < after <= observed_on:
         return False
-    if was_current and before >= listed_date:
+    if current_before and before >= current_before:
         return False
     # Only the live response is stored. The comparison cannot normalize article text.
     expected = prior
-    if not was_current:
+    if not current_before:
         expected = prior.replace("<현행여부>N</현행여부>".encode(), "<현행여부>Y</현행여부>".encode(), 1)
     expected = expected.replace(f"<생성일자>{before:%Y%m%d}</생성일자>".encode(),
                                 f"<생성일자>{after:%Y%m%d}</생성일자>".encode(), 1)
@@ -471,17 +471,45 @@ def _confirmed_intervening_issue(listing: dict, earlier: dict) -> bool:
     """A cached Y can predate the entire interval in which the issue was historical."""
     from .api_client import search_admrules
 
-    result = search_admrules(query=listing["행정규칙명"], history=True)
-    rows = [row for row in result["admrules"] if row.get("행정규칙ID") == listing["행정규칙ID"]
-            and row.get("생성일자") == listing["생성일자"]]
-    if result["totalCnt"] != len(result["admrules"]) or len(rows) != 2 or not listing.get("행정규칙종류"):
+    def history(title: str) -> list[dict]:
+        result = search_admrules(query=title, history=True)
+        if result["totalCnt"] != len(result["admrules"]):
+            return []
+        return [row for row in result["admrules"] if row.get("행정규칙ID") == listing["행정규칙ID"]]
+
+    rows = history(listing["행정규칙명"])
+    kind = listing.get("행정규칙종류")
+    earlier_kind = kind
+    renamed = listing["행정규칙명"] != earlier["행정규칙명"]
+    if renamed:
+        # A ministry rename can update the type prefix and the two inventory dates separately.
+        prefix, _, title = earlier["행정규칙명"].partition(") ")
+        agency = listing["소관부처명"]
+        if (not prefix.startswith("(") or not prefix[1:].strip() or not title.strip()
+                or listing["행정규칙명"] != f"({agency}) {title}" or kind != agency + earlier["행정규칙종류"]
+                or not rows or rows != history(earlier["행정규칙명"])):
+            return False
+        earlier_kind = prefix[1:] + earlier["행정규칙종류"]
+        first = _source_date(earlier, "발령일자")
+        if not first or sum(row.get("현행연혁구분") == "현행" for row in rows) != 1:
+            return False
+        # Treat an undated issuance as a possible intervening row.
+        rows = [row for row in rows if (_source_date(row, "발령일자") or first) >= first]
+    else:
+        rows = [row for row in rows if row.get("생성일자") == listing["생성일자"]]
+    if len(rows) != 2 or not kind:
         return False
     by_status = {row.get("현행연혁구분"): row for row in rows}
     fields = ("행정규칙일련번호", "행정규칙명", "소관부처명", "발령번호", "발령일자", "시행일자", "제개정구분코드")
-    for status, issue in (("현행", listing), ("연혁", earlier)):
+    for status, issue, expected_kind in (("현행", listing, kind), ("연혁", earlier, earlier_kind)):
         row = by_status.get(status)
-        if not row or row.get("행정규칙종류") != listing["행정규칙종류"] or any(row.get(k) != issue[k] for k in fields):
+        if not row or row.get("행정규칙종류") != expected_kind or any(row.get(k) != issue[k] for k in fields):
             return False
+    if renamed:
+        issued, listed = _source_date(listing, "발령일자"), _source_date(listing, "생성일자")
+        transition = _source_date(by_status["연혁"], "생성일자")
+        return (by_status["현행"].get("생성일자") == listing["생성일자"] and issued is not None
+                and listed is not None and transition is not None and issued <= transition <= listed)
     return True
 
 
@@ -505,7 +533,7 @@ def _confirmed_replacement(listing: dict, replacement: bytes, observed_on: date,
         value = listing.get(key, "").strip()
         if not value or value != old[key].strip() or not new[key].strip():
             return None
-        if (not earlier or key in {"행정규칙ID", "행정규칙명", "소관부처명"}) and value != new[key].strip():
+        if (not earlier or key in {"행정규칙ID", "소관부처명"}) and value != new[key].strip():
             return None
     for key in ("발령일자", "시행일자"):
         day, previous = _source_date(new, key), _source_date(old, key)
@@ -518,9 +546,13 @@ def _confirmed_replacement(listing: dict, replacement: bytes, observed_on: date,
                 or parse_detail(original).findtext("행정규칙기본정보/생성일자") != listing["생성일자"]):
             return None
         originals = list(cache.superseded_details(serial)) if cached == replacement else [cached]
-        if not any(_restored_bytes_match(raw, replacement, generated, observed_on) for raw in originals):
-            predates = any(_restored_bytes_match(raw, replacement, generated, observed_on, was_current=True)
-                           for raw in originals)
+        renamed = listing["행정규칙명"] != new["행정규칙명"]
+        if renamed or not any(_restored_bytes_match(raw, replacement, generated, observed_on) for raw in originals):
+            cutoff = _source_date(listing, "발령일자") if renamed else generated
+            predates = cutoff and any(
+                _restored_bytes_match(raw, replacement, generated, observed_on, current_before=cutoff)
+                for raw in originals
+            )
             if not predates or not _confirmed_intervening_issue(listing, new):
                 return None
     elif cached is not None and cached != replacement:
