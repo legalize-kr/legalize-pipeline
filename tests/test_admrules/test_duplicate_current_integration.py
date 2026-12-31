@@ -21,7 +21,6 @@ def duplicate_source(tmp_path, monkeypatch, fixtures_dir):
     source = fixtures_dir / "admrule_duplicate_current_2088530"
     monkeypatch.setattr(cache, "CACHE_DIR", tmp_path / "cache")
     monkeypatch.setattr(checkpoint, "CHECKPOINT_FILE", tmp_path / "checkpoint.json")
-    monkeypatch.setattr(fetch_cache, "record_requests", lambda *args, **kwargs: None)
     monkeypatch.setattr(update, "_date_range", lambda days: "20261014~20261028")
     requests = []
 

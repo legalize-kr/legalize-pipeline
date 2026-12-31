@@ -115,7 +115,6 @@ def test_effective_repeal_supersedes_stale_listing_but_preserves_issued_history(
     from admrules import api_client, weekend
 
     monkeypatch.setattr(cache, "CACHE_DIR", tmp_path / "cache")
-    monkeypatch.setattr(fetch_cache, "record_requests", lambda *args, **kwargs: None)
     cache.put_detail("1", detail("1"))  # Previously current, still cached as Y.
     cache.put_detail("2", detail("2", issue="20240201", effective="20240301", status="N",
                                  amendment="폐지", code="200404"))
@@ -206,7 +205,6 @@ def test_repeal_without_predecessor_preserves_publication_in_git(tmp_path, monke
 
 def test_future_revision_stays_in_history_and_current_body_is_restored(tmp_path, monkeypatch):
     monkeypatch.setattr(cache, "CACHE_DIR", tmp_path / "cache")
-    monkeypatch.setattr(fetch_cache, "record_requests", lambda *args, **kwargs: None)
     monkeypatch.setattr(fetch_cache.checkpoint, "mark_detail_processed", lambda *args: None)
     cache.put_detail("1", detail("1"))
     cache.put_detail("2", detail("2", name="새 규정", status="N", issue="20260201", effective="20990101"))
@@ -259,7 +257,6 @@ def test_daily_rechecks_older_snapshot_selection(tmp_path, monkeypatch, scenario
 
     monkeypatch.setattr(cache, "CACHE_DIR", tmp_path / "cache")
     monkeypatch.setattr(fetch_cache.checkpoint, "CHECKPOINT_FILE", tmp_path / "checkpoint.json")
-    monkeypatch.setattr(fetch_cache, "record_requests", lambda *args, **kwargs: None)
     older = detail("1")
     newer = detail("2", issue="20240201", effective="20240201")
     cache.put_detail("1", older)
@@ -357,7 +354,6 @@ def test_withdrawn_later_revision_does_not_override_current_list(tmp_path, monke
 
     monkeypatch.setattr(cache, "CACHE_DIR", tmp_path / "cache")
     monkeypatch.setattr(checkpoint, "CHECKPOINT_FILE", tmp_path / "checkpoint.json")
-    monkeypatch.setattr(fetch_cache, "record_requests", lambda *args, **kwargs: None)
     listed, withdrawn, replacement = "2100000281328", "2100000289334", "2100000289642"
     cache.put_detail(listed, detail(listed, issue="20260608"))
     issued = detail(withdrawn, issue="20261207")
@@ -540,7 +536,6 @@ def test_absent_rule_no_result_excludes_current_but_preserves_history(tmp_path, 
     from types import SimpleNamespace
     from admrules import api_client
     monkeypatch.setattr(cache, "CACHE_DIR", tmp_path / "cache")
-    monkeypatch.setattr(fetch_cache, "record_requests", lambda *args, **kwargs: None)
     cache.put_detail("1", detail("1"))
     withdrawn = detail("2", name="목록에서 제외된 규정").replace(b">123<", b">456<")
     cache.put_detail("2", withdrawn)
@@ -642,7 +637,6 @@ def test_missing_id_is_excluded_only_when_live_detail_has_a_supported_reassignme
 @pytest.mark.parametrize("entrypoint", ["update", "import"])
 def test_archive_only_revision_does_not_skip_main_import(tmp_path, monkeypatch, entrypoint):
     monkeypatch.setattr(cache, "CACHE_DIR", tmp_path / "cache")
-    monkeypatch.setattr(fetch_cache, "record_requests", lambda *args, **kwargs: None)
     cache.put_detail("1", detail("1"))
     repo = tmp_path / "out"
     init_repo(repo)
@@ -721,7 +715,6 @@ def test_current_cached_non_current_detail_is_refetched_through_api(tmp_path, mo
     from admrules import api_client
     from types import SimpleNamespace
     monkeypatch.setattr(cache, "CACHE_DIR", tmp_path / "cache")
-    monkeypatch.setattr(fetch_cache, "record_requests", lambda *args, **kwargs: None)
     monkeypatch.setattr(fetch_cache.checkpoint, "mark_detail_processed", lambda *args: None)
     cache.put_detail("1", detail("1", status="N"))
     calls = []
@@ -1206,6 +1199,45 @@ def test_weekend_recovers_unchecked_out_history_from_partial_clone(tmp_path, mon
     assert "정정" in next(candidate.rglob("본문.md")).read_text()
 
 
+def test_daily_refresh_budgets_for_actual_inventory_before_fetching_details(tmp_path, monkeypatch):
+    from functools import partial
+    from types import SimpleNamespace
+
+    from admrules import api_client
+    from core import quota_budget
+
+    monkeypatch.setattr(cache, "CACHE_DIR", tmp_path / "cache")
+    monkeypatch.setattr(fetch_cache, "ensure_headroom", partial(quota_budget.ensure_headroom, daily_budget=300_000))
+    repo = tmp_path / "repo"
+    init_repo(repo)
+    cache.put_detail("1", detail("1"))
+    import_from_cache(repo, commit=True)
+    current = source_row("1")
+    history = [current]
+
+    def get(url, params, timeout):
+        assert "nw" in params, "unexpected detail fetch"
+        rows = history if params["nw"] == "2" else [current]
+        items = "".join("<admrul>" + "".join(f"<{k}>{v}</{k}>" for k, v in row.items()) + "</admrul>" for row in rows)
+        xml = f"<AdmRulSearch><totalCnt>{len(rows)}</totalCnt><page>1</page>{items}</AdmRulSearch>"
+        return SimpleNamespace(content=xml.encode(), status_code=200, raise_for_status=lambda: None)
+
+    monkeypatch.setattr(api_client.requests, "get", get)
+    quota_budget.record_requests(209_998, corpus="earlier")
+    assert fetch_cache.refresh(published_repo=repo, workers=1) == {"1"}
+    assert quota_budget.used_today() == 210_000
+    before = snapshot.load_current_snapshot()
+    assert before["rules"] == {"123": "1"}
+
+    # Two list pages fit, but one unseen revision does not.
+    history.append(source_row("2", 현행연혁구분="연혁"))
+    monkeypatch.setattr(quota_budget, "STATE_FILE", tmp_path / "next.json")
+    quota_budget.record_requests(209_998, corpus="earlier")
+    with pytest.raises(RuntimeError, match="used=210000 expected=1"):
+        fetch_cache.refresh(published_repo=repo, workers=1)
+    assert snapshot.load_current_snapshot() == before and cache.get_detail("2") is None
+
+
 def test_weekend_rechecks_current_body_even_without_changed_metadata(tmp_path, monkeypatch):
     from admrules import api_client
     from types import SimpleNamespace
@@ -1228,13 +1260,16 @@ def test_weekend_rechecks_current_body_even_without_changed_metadata(tmp_path, m
         raw = corrected if "ID" in params else "<Law>일치하는 행정규칙이 없습니다.</Law>".encode()
         return SimpleNamespace(content=raw, status_code=200, raise_for_status=lambda: None)
 
+    def search(**kw):
+        rows = [source_row("1"), source_row("2", 현행연혁구분="연혁")] if kw["history"] else [source_row("1")]
+        return {"totalCnt": len(rows), "admrules": rows}
+
     monkeypatch.setattr(api_client.requests, "get", get)
-    monkeypatch.setattr(fetch_cache, "fetch_all_current", lambda **kw: [source_row("1")] if kw.get("history") is False
-                        else [source_row("1"), source_row("2", 현행연혁구분="연혁")])
+    monkeypatch.setattr(fetch_cache, "search_admrules", search)
     fetch_cache.refresh(published_repo=repo, workers=1, skip_quota_check=True)
     assert not calls
     fetch_cache.refresh(published_repo=repo, workers=1, verify_current=True)
-    assert headroom == [1, 1]
+    assert headroom == [1, 1, 1]
     assert quota == [1, 1]
     assert snapshot.load_current_snapshot()["conflicts"] == [
         {"id": "123", "serial": "1", "reason": "current_list_detail_disagreement"}]
@@ -1252,7 +1287,6 @@ def test_recheck_unpublished_future_revision_before_import(tmp_path, monkeypatch
 
     monkeypatch.setattr(cache, "CACHE_DIR", tmp_path / "cache")
     monkeypatch.setattr(checkpoint, "CHECKPOINT_FILE", tmp_path / "checkpoint.json")
-    monkeypatch.setattr(fetch_cache, "record_requests", lambda *a, **kw: None)
     repo = tmp_path / "repo"
     init_repo(repo)
     weekend.git(repo, "commit", "--allow-empty", "-m", "initial commit")
@@ -1376,7 +1410,6 @@ def test_different_withdrawals_on_consecutive_inventories(tmp_path, monkeypatch)
     monkeypatch.setattr(cache, "CACHE_DIR", tmp_path / "cache")
     monkeypatch.setattr(checkpoint, "CHECKPOINT_FILE", tmp_path / "checkpoint.json")
     monkeypatch.setattr(api_client, "BACKOFF_BASE_SECONDS", 0)
-    monkeypatch.setattr(fetch_cache, "record_requests", lambda *a, **kw: None)
     waits = []
     monkeypatch.setattr(fetch_cache, "sleep", waits.append)
     monkeypatch.setattr(fetch_cache, "committed_serials", lambda repo: {"1"})

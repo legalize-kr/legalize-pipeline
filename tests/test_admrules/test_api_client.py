@@ -58,19 +58,20 @@ def test_search_admrules_history_uses_nw_2(monkeypatch):
 
 
 def test_search_rechecks_the_same_page_without_logging_the_query(monkeypatch, caplog):
-    seen, extra = [], []
-    monkeypatch.setattr(api_client, "record_requests", lambda n, **kw: extra.append(n))
+    from types import SimpleNamespace
+
+    seen, attempts = [], []
+    monkeypatch.setattr(api_client, "record_requests", lambda n, **kw: attempts.append(n))
     monkeypatch.setattr(api_client, "sleep", lambda _: None)
 
-    def request(url, params):
+    def request(url, params, timeout):
         seen.append(dict(params))
-        if len(seen) == 1:
-            return Response(b"<AdmRulSearch>")
-        return Response(b"<AdmRulSearch><totalCnt>100</totalCnt><page>2</page></AdmRulSearch>")
+        xml = b"<AdmRulSearch>" if len(seen) == 1 else b"<AdmRulSearch><totalCnt>100</totalCnt><page>2</page></AdmRulSearch>"
+        return SimpleNamespace(content=xml, status_code=200, raise_for_status=lambda: None)
 
-    monkeypatch.setattr(api_client, "_request", request)
+    monkeypatch.setattr(api_client.requests, "get", request)
     assert api_client.search_admrules(query="private-query", page=2, history=True)["page"] == 2
-    assert len(seen) == 2 and seen[0] == seen[1] and extra == [1]
+    assert len(seen) == 2 and seen[0] == seen[1] and attempts == [1, 1]
     assert "page=2" in caplog.text and "nw=2" in caplog.text and "private-query" not in caplog.text
 
 

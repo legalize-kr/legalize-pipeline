@@ -3,6 +3,8 @@
 import hashlib
 import logging
 import re
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import ContextVar
 from threading import Lock
 from time import sleep
 from xml.etree import ElementTree
@@ -28,12 +30,20 @@ logger = logging.getLogger(__name__)
 
 _throttle = Throttle(REQUEST_DELAY_SECONDS)
 _quota_lock = Lock()
+request_guard = ContextVar("admrule_request_guard", default=None)
 
 
-def _record_detail_attempt() -> None:
+def detail_workers(workers: int) -> ThreadPoolExecutor:
+    # A worker thread does not inherit the calling refresh's request guard.
+    return ThreadPoolExecutor(max_workers=workers, initializer=request_guard.set, initargs=(request_guard.get(),))
+
+
+def _record_attempt() -> None:
     # The shared ledger performs a read-modify-write. Serialize workers even
     # when a retry fails before it can produce a cache entry.
     with _quota_lock:
+        if guard := request_guard.get():
+            guard(expected_requests=1, corpus="admrules")
         record_requests(1, corpus="admrules")
 
 
@@ -79,7 +89,7 @@ def _request(url: str, params: dict) -> requests.Response:
     def record_attempt() -> None:
         nonlocal attempts
         attempts += 1
-        _record_detail_attempt()
+        _record_attempt()
 
     def check_detail_error(error: requests.RequestException) -> bool:
         nonlocal first_page
@@ -102,7 +112,7 @@ def _request(url: str, params: dict) -> requests.Response:
         max_retries=MAX_RETRIES,
         backoff_base=BACKOFF_BASE_SECONDS,
         non_retry_error=check_detail_error if detail else None,
-        on_attempt=record_attempt if detail else None,
+        on_attempt=record_attempt,
     )
 
 
@@ -163,8 +173,6 @@ def _search_response(params: dict) -> ElementTree.Element:
         try:
             return _parse_xml(resp.content, context, query=params["query"])
         except ElementTree.ParseError:
-            # The page loop accounts for successful responses.
-            record_requests(1, corpus="admrules")
             if retry:
                 raise
             sleep(BACKOFF_BASE_SECONDS)

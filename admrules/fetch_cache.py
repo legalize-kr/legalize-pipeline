@@ -2,7 +2,7 @@
 
 import argparse
 import logging
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import as_completed
 from functools import wraps
 from pathlib import Path
 from time import sleep
@@ -10,7 +10,7 @@ from urllib.parse import quote
 
 from core.counter import Counter
 from core.github_actions import report_unresolved_history
-from core.quota_budget import ensure_headroom, record_requests
+from core.quota_budget import ensure_headroom
 
 from . import cache, checkpoint
 from .api_client import (
@@ -19,7 +19,9 @@ from .api_client import (
     UpstreamXMLFailure,
     _cached_detail_root,
     _live_detail,
+    detail_workers,
     get_admrule_detail,
+    request_guard,
     search_admrules,
 )
 from .config import ADMRULE_TYPES, CONCURRENT_WORKERS, VALID_ADMRULE_TYPES
@@ -106,10 +108,11 @@ def fetch_all_current(
                 date_range=date_range,
                 history=history,
             )
-            record_requests(1, corpus="admrules")
             total = result["totalCnt"]
             if expected_total is None:
                 expected_total = total
+                if total > 100 and max_entries is None and (guard := request_guard.get()):
+                    guard(expected_requests=(total - 1) // 100, corpus="admrules")
             page_entries = result["admrules"]
             expected_size = min(100, max(0, total - (page - 1) * 100))
             if total != expected_total or len(page_entries) != expected_size:
@@ -184,7 +187,7 @@ def fetch_details(entries: list[dict], workers: int = CONCURRENT_WORKERS, limit:
     forced = ((unpublished or set()) - current_serials) | (recheck or set())
     counter = Counter()
     missing = set()
-    with ThreadPoolExecutor(max_workers=workers) as pool:
+    with detail_workers(workers) as pool:
         futures = [pool.submit(_fetch_detail_task, serial, counter, refresh_current and serial in current_serials,
                                force_refresh=serial in forced, listing=rows[serial]) for serial in serials]
         for future in as_completed(futures):
@@ -262,13 +265,23 @@ def main() -> None:
     refresh(**vars(args))
 
 
+def _guard_requests(operation):
+    @wraps(operation)
+    def run(**kwargs):
+        token = request_guard.set(None if kwargs.get("skip_quota_check") else ensure_headroom)
+        try:
+            return operation(**kwargs)
+        finally:
+            request_guard.reset(token)
+    return run
+
+
+@_guard_requests
 @retry_source_change
 def refresh(*, published_repo: Path | None = None, workers: int = CONCURRENT_WORKERS,
             knd: list[str] | None = None, org: str = "", limit: int | None = None,
             skip_quota_check: bool = False, verify_current: bool = False,
             _recheck: set[str] | None = None) -> set[str]:
-    if not skip_quota_check:
-        ensure_headroom(expected_requests=1 if verify_current else limit or 60000, corpus="admrules")
     entries = fetch_all_current(knd_values=knd, org=org, max_entries=limit)
     full_run = limit is None and knd is None and not org
     current = fetch_all_current(history=False) if full_run else []
@@ -277,10 +290,11 @@ def refresh(*, published_repo: Path | None = None, workers: int = CONCURRENT_WOR
     listed = {row["행정규칙일련번호"] for row in entries + current}
     published = committed_serials(published_repo) if full_run and published_repo is not None else None
     unpublished = listed - published if published is not None else set()
-    if verify_current and not skip_quota_check:
+    if not skip_quota_check:
+        # Only a full verification schedules every current row. The daily path rechecks changes on demand.
         missing = listed - set(cache.list_cached_serials())
         required = missing | unpublished | (listed & (_recheck or set()))
-        ensure_headroom(expected_requests=len(required) + len(current), corpus="admrules")
+        ensure_headroom(expected_requests=len(required) + (len(current) if verify_current else 0), corpus="admrules")
     source_errors = {}
     deferred = current_rechecks(current, published, _recheck)
     counter = fetch_details(entries + current, workers=workers, limit=limit, refresh_current=full_run,

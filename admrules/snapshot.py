@@ -5,7 +5,6 @@ import logging
 import os
 import subprocess
 from collections.abc import Callable, Set
-from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime
 from itertools import chain
 from pathlib import Path
@@ -14,7 +13,7 @@ from zoneinfo import ZoneInfo
 from core.atomic_io import atomic_write_bytes, atomic_write_text
 
 from . import cache
-from .api_client import SourceChanged
+from .api_client import SourceChanged, detail_workers
 from .converter import admrule_identity, format_date, get_admrule_path, has_current_content, is_repeal_revision, reset_path_registry, xml_to_markdown
 
 SNAPSHOT_NAME = "current_snapshot.json"
@@ -526,7 +525,7 @@ def _refresh_changed_details(rules: dict, repo: Path, paths: dict[str, str], req
     if changed:
         logger.info("Rechecking %s selected administrative rules against live details", len(changed))
     replacements = {}
-    with ThreadPoolExecutor(max_workers=workers) as pool:
+    with detail_workers(workers) as pool:
         for index, result in enumerate(pool.map(refresh, changed), 1):
             if result:
                 identity, replacement = result

@@ -3,6 +3,7 @@
 import hashlib
 import json
 import sys
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -10,7 +11,7 @@ from unittest.mock import Mock
 import pytest
 import yaml
 
-from admrules import fetch_cache
+from admrules import api_client, fetch_cache
 from core import quota_budget
 from core.counter import Counter
 
@@ -35,13 +36,10 @@ def test_weekend_update_uses_the_shared_cache_budget(tmp_path):
 
 @pytest.fixture
 def verified_no_result(tmp_path, monkeypatch, fixtures_dir):
-    from admrules import api_client
-
     monkeypatch.setattr(api_client, "sleep", lambda _: None)
     monkeypatch.setattr(fetch_cache, "sleep", lambda _: None)
     monkeypatch.setattr(fetch_cache.cache, "CACHE_DIR", tmp_path / "cache")
     monkeypatch.setattr(fetch_cache.checkpoint, "CHECKPOINT_FILE", tmp_path / "checkpoint.json")
-    monkeypatch.setattr(fetch_cache, "record_requests", lambda *args, **kwargs: None)
     evidence = json.loads((fixtures_dir / "admrule_no_result_2100000287624.json").read_text(encoding="utf-8"))
     raw = (fixtures_dir / evidence["detail"]["fixture"]).read_bytes()
     assert hashlib.sha256(raw).hexdigest() == evidence["detail"]["sha256"]
@@ -131,8 +129,6 @@ def test_relisted_revision_cannot_pass_the_retry_with_cached_current_xml(verifie
 
 
 def test_parallel_detail_budget_counts_confirmations_and_failures_once(tmp_path, monkeypatch):
-    from admrules import api_client
-
     ledger = tmp_path / "quota.json"
     monkeypatch.setattr(api_client, "record_requests", lambda count, **kw: quota_budget.record_requests(count, path=ledger, **kw))
     monkeypatch.setattr(api_client._throttle, "wait", lambda: None)
@@ -191,6 +187,53 @@ def test_verified_no_result_preserves_current_selection(verified_no_result, tmp_
     assert fetch_cache.cache.get_detail("2100000287624") is None
 
 
+@pytest.mark.parametrize("org", ["", "123"])
+def test_refresh_checks_remaining_pages_before_continuing(monkeypatch, org):
+    monkeypatch.setattr(fetch_cache, "ensure_headroom", partial(quota_budget.ensure_headroom, daily_budget=100))
+    quota_budget.record_requests(68, corpus="earlier")
+    rows = "".join(f"<admrul><행정규칙일련번호>{i}</행정규칙일련번호></admrul>" for i in range(100))
+    xml = f"<AdmRulSearch><totalCnt>201</totalCnt><page>1</page>{rows}</AdmRulSearch>"
+    get = Mock(return_value=SimpleNamespace(content=xml.encode(), status_code=200, raise_for_status=lambda: None))
+    monkeypatch.setattr(api_client.requests, "get", get)
+    with pytest.raises(RuntimeError, match="used=69 expected=2"):
+        fetch_cache.refresh(org=org)
+    assert get.call_count == 1
+
+
+@pytest.mark.parametrize("failure", ["timeout", "malformed"])
+def test_list_retry_cannot_spend_reserved_headroom(monkeypatch, failure):
+    monkeypatch.setattr(fetch_cache, "ensure_headroom", partial(quota_budget.ensure_headroom, daily_budget=100))
+    monkeypatch.setattr(api_client, "BACKOFF_BASE_SECONDS", 0)
+    monkeypatch.setattr(api_client, "sleep", lambda _: None)
+    quota_budget.record_requests(69, corpus="earlier")
+    get = Mock(return_value=SimpleNamespace(content=b"<AdmRulSearch>", status_code=200, raise_for_status=lambda: None))
+    if failure == "timeout":
+        get.side_effect = api_client.requests.Timeout()
+    monkeypatch.setattr(api_client.requests, "get", get)
+    with pytest.raises(RuntimeError, match="used=70 expected=1"):
+        fetch_cache.refresh()
+    assert get.call_count == 1 and quota_budget.used_today() == 70
+
+
+def test_parallel_retries_obey_refresh_budget_and_explicit_skip(tmp_path, monkeypatch):
+    monkeypatch.setattr(fetch_cache.cache, "CACHE_DIR", tmp_path / "cache")
+    monkeypatch.setattr(fetch_cache, "ensure_headroom", partial(quota_budget.ensure_headroom, daily_budget=100))
+    monkeypatch.setattr(api_client._throttle, "wait", lambda: None)
+    monkeypatch.setattr(api_client, "sleep", lambda _: None)
+    rows = [{"행정규칙일련번호": str(i)} for i in range(4)]
+    monkeypatch.setattr(fetch_cache, "fetch_all_current", lambda **kw: rows)
+    get = Mock(return_value=SimpleNamespace(content=b"<Broken>", status_code=200, raise_for_status=lambda: None))
+    monkeypatch.setattr(api_client.requests, "get", get)
+    quota_budget.record_requests(66, corpus="earlier")
+    with pytest.raises(SystemExit, match="errors=4"):
+        fetch_cache.refresh(workers=4)
+    assert get.call_count == 4 and quota_budget.used_today() == 70
+    assert api_client.request_guard.get() is None
+    with pytest.raises(SystemExit, match="errors=4"):
+        fetch_cache.refresh(workers=4, skip_quota_check=True)
+    assert get.call_count == 12 and quota_budget.used_today() == 78
+
+
 def test_fetch_all_current_pages_until_total(monkeypatch):
     calls = []
 
@@ -202,7 +245,6 @@ def test_fetch_all_current_pages_until_total(monkeypatch):
         }
 
     monkeypatch.setattr(fetch_cache, "search_admrules", fake_search_admrules)
-    monkeypatch.setattr(fetch_cache, "record_requests", lambda count, corpus: None)
 
     entries = fetch_cache.fetch_all_current(knd_values=["3"], org="1741000")
     assert entries == [{"행정규칙일련번호": str(i)} for i in range(101)]
@@ -219,7 +261,6 @@ def test_fetch_all_current_ignores_stale_page_checkpoint(monkeypatch):
 
     monkeypatch.setattr(fetch_cache.checkpoint, "is_page_processed", lambda knd, page, org: True)
     monkeypatch.setattr(fetch_cache, "search_admrules", fake_search_admrules)
-    monkeypatch.setattr(fetch_cache, "record_requests", lambda count, corpus: None)
 
     assert fetch_cache.fetch_all_current(knd_values=["1"]) == [{"행정규칙일련번호": "fresh"}]
     assert calls == [1]
@@ -237,7 +278,6 @@ def test_fetch_all_current_filters_date_range(monkeypatch):
         }
 
     monkeypatch.setattr(fetch_cache, "search_admrules", fake_search_admrules)
-    monkeypatch.setattr(fetch_cache, "record_requests", lambda count, corpus: None)
 
     assert fetch_cache.fetch_all_current(knd_values=["1"], date_range="20260501~20260511") == [
         {"행정규칙일련번호": "new", "발령일자": "2026-05-01"}
@@ -250,7 +290,6 @@ def test_fetch_details_deduplicates_and_limits(monkeypatch):
     monkeypatch.setattr(fetch_cache.cache, "get_detail", lambda serial: None)
     monkeypatch.setattr(fetch_cache, "get_admrule_detail", lambda serial, **kwargs: fetched.append(serial) or b"<xml/>")
     monkeypatch.setattr(fetch_cache.checkpoint, "mark_detail_processed", lambda serial: None)
-    monkeypatch.setattr(fetch_cache, "record_requests", lambda count, corpus: None)
 
     counter = fetch_cache.fetch_details(
         [
@@ -297,7 +336,6 @@ def test_unreadable_published_history_stops_full_recovery(tmp_path, monkeypatch)
 
 def test_full_fetch_recovers_unlisted_published_xml_before_archiving(tmp_path, monkeypatch, caplog):
     monkeypatch.setattr(fetch_cache.cache, "CACHE_DIR", tmp_path)
-    monkeypatch.setattr(fetch_cache, "record_requests", lambda *args, **kwargs: None)
     fetch_cache.cache.put_detail("2", b"previously cached")
     calls = []
 
@@ -349,7 +387,6 @@ def test_default_fetch_has_no_kind_filter_and_keeps_nonstandard_types(monkeypatc
         calls.append(kwargs)
         return {"totalCnt": 1, "admrules": [{"행정규칙일련번호": "123", "행정규칙종류": "세칙"}]}
     monkeypatch.setattr(fetch_cache, "search_admrules", search)
-    monkeypatch.setattr(fetch_cache, "record_requests", lambda *args, **kwargs: None)
     assert fetch_cache.fetch_all_current()[0]["행정규칙종류"] == "세칙"
     assert len(calls) == 1 and calls[0]["knd"] == "" and calls[0]["history"] is True
 
@@ -364,7 +401,6 @@ def test_default_fetch_has_no_kind_filter_and_keeps_nonstandard_types(monkeypatc
 def test_incomplete_list_fails_before_pruning(monkeypatch, responses):
     responses = iter(responses)
     monkeypatch.setattr(fetch_cache, "search_admrules", lambda **kwargs: next(responses))
-    monkeypatch.setattr(fetch_cache, "record_requests", lambda *args, **kwargs: None)
     with pytest.raises(RuntimeError):
         fetch_cache.fetch_all_current()
 
@@ -399,7 +435,6 @@ def test_source_change_restarts_from_first_page_before_pruning(monkeypatch):
 
     monkeypatch.setattr(fetch_cache, "search_admrules", search)
     monkeypatch.setattr(fetch_cache, "sleep", waits.append)
-    monkeypatch.setattr(fetch_cache, "record_requests", lambda *a, **kw: None)
     monkeypatch.setattr(sys, "argv", ["admrules.fetch_cache", "--skip-quota-check", "--limit", "200"])
     details = []
     monkeypatch.setattr(fetch_cache, "fetch_details", lambda entries, **kw: details.extend(entries) or Counter())
@@ -412,7 +447,6 @@ def test_source_change_restarts_from_first_page_before_pruning(monkeypatch):
 def test_persistently_incomplete_pages_stop_before_detail_fetch(monkeypatch):
     waits = []
     monkeypatch.setattr(fetch_cache, "sleep", waits.append)
-    monkeypatch.setattr(fetch_cache, "record_requests", lambda *a, **kw: None)
     search = Mock(return_value={"totalCnt": 100, "admrules": []})
     monkeypatch.setattr(fetch_cache, "search_admrules", search)
     details = Mock()
