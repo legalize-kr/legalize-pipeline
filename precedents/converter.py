@@ -234,7 +234,7 @@ def cap_filename_bytes(filename: str, serial: str) -> str:
 def normalize_case_name(text: str) -> str:
     """Inline whitespace normalization for 사건명 (frontmatter + H1 title).
 
-    - Converts <br/> / <br> to a single space (keeps the name single-line)
+    - Converts <br/> / <br> and embedded line breaks to spaces
     - Strips all other HTML tags
     - Unescapes HTML entities
     - Collapses runs of 3+ spaces/NBSPs to a single space
@@ -242,6 +242,7 @@ def normalize_case_name(text: str) -> str:
     text = _BR_RE.sub(" ", text)
     text = _HTML_TAG_RE.sub("", text)
     text = html.unescape(text)
+    text = re.sub(r" *[\r\n][ \r\n]*", " ", text)
     text = _MULTI_SPACE_RE.sub(" ", text)
     return escape_accidental_markdown_links(text.strip())
 

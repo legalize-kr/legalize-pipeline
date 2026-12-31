@@ -291,6 +291,21 @@ def test_precedent_to_markdown_has_valid_frontmatter():
     assert fm["첨부파일"] == []
 
 
+def test_case_name_is_one_line_without_flattening_xml_body():
+    raw = (
+        "<PrecService><판례정보일련번호>1</판례정보일련번호>"
+        "<사건명>가&amp;나 \r\n\r\n다<![CDATA[\r라]]>&#13;마</사건명>"
+        "<판례내용>가&amp;나\r\n다<![CDATA[\r라]]>&#13;마</판례내용></PrecService>"
+    ).encode()
+    data = conv.parse_precedent_xml(raw)
+    assert data["사건명"] == "가&나 \n\n다\n라\r마"
+    assert data["판례내용"] == "가&나\n다\n라\r마"
+    header, body = conv.precedent_to_markdown(data).split("\n---\n")
+    assert yaml.safe_load(header)["사건명"] == "가&나 다 라 마"
+    assert body.startswith("\n# 가&나 다 라 마\n\n")
+    assert "## 판례내용\n\n가&나\n다\n라\r마\n" in body
+
+
 def test_long_case_name_stays_on_one_line_like_the_full_compiler():
     data = conv.parse_precedent_xml(VALID_XML)
     data["사건명"] = "손해배상 청구 사건 " * 12
