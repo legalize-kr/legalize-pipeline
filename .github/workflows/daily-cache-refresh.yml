@@ -10,6 +10,21 @@ on:
         required: false
         default: '20000'
         type: string
+      refresh_precedents:
+        description: 'Re-fetch cached precedent detail XMLs from the API'
+        required: false
+        default: false
+        type: boolean
+      recheck_precedent_no_result:
+        description: 'Re-check precedent IDs recorded in _no_result_ids.txt'
+        required: false
+        default: false
+        type: boolean
+      precedents_only:
+        description: 'Only refresh the precedents cache (skip laws, admrules, ordinances)'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -34,6 +49,7 @@ jobs:
 
     steps:
       - name: Checkout law repo
+        if: ${{ inputs.precedents_only != true }}
         uses: actions/checkout@v6
         with:
           repository: legalize-kr/legalize-kr
@@ -42,6 +58,7 @@ jobs:
           path: LEGALIZE-KR-WORKSPACE-ROOT/legalize-kr
 
       - name: Checkout published administrative rules
+        if: ${{ inputs.precedents_only != true }}
         uses: actions/checkout@v6
         with:
           repository: legalize-kr/admrule-kr
@@ -49,6 +66,7 @@ jobs:
           path: LEGALIZE-KR-WORKSPACE-ROOT/admrule-kr
 
       - name: Checkout published ordinances
+        if: ${{ inputs.precedents_only != true }}
         uses: actions/checkout@v6
         with:
           repository: legalize-kr/ordinance-kr
@@ -99,6 +117,7 @@ jobs:
       - name: Fetch laws cache
         id: fetch_laws
         continue-on-error: true
+        if: ${{ inputs.precedents_only != true }}
         working-directory: ${{ env.PIPELINE_REPO }}
         env:
           LAW_OC: ${{ secrets.LAW_OC }}
@@ -117,13 +136,23 @@ jobs:
         working-directory: ${{ env.PIPELINE_REPO }}
         env:
           LAW_OC: ${{ secrets.LAW_OC }}
+          REFRESH_PRECEDENTS: ${{ inputs.refresh_precedents }}
+          RECHECK_PRECEDENT_NO_RESULT: ${{ inputs.recheck_precedent_no_result }}
         run: |
           . "$WORKSPACE_ROOT/.venv/bin/activate"
-          python -m precedents.fetch_cache
+          extra_args=()
+          if [ "$REFRESH_PRECEDENTS" = "true" ]; then
+            extra_args+=(--refresh)
+          fi
+          if [ "$RECHECK_PRECEDENT_NO_RESULT" = "true" ]; then
+            extra_args+=(--recheck-no-result)
+          fi
+          python -m precedents.fetch_cache ${extra_args[@]+"${extra_args[@]}"}
 
       - name: Fetch administrative rules history cache
         id: fetch_admrules
         continue-on-error: true
+        if: ${{ inputs.precedents_only != true }}
         working-directory: ${{ env.PIPELINE_REPO }}
         env:
           LAW_OC: ${{ secrets.LAW_OC }}
@@ -134,6 +163,7 @@ jobs:
       - name: Fetch ordinances cache
         id: fetch_ordinances
         continue-on-error: true
+        if: ${{ inputs.precedents_only != true }}
         working-directory: ${{ env.PIPELINE_REPO }}
         env:
           LAW_OC: ${{ secrets.LAW_OC }}

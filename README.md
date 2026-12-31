@@ -138,6 +138,12 @@ python -m precedents.fetch_cache
 # 이전 목록 재사용
 python -m precedents.fetch_cache --skip-list
 
+# 캐시된 상세 XML 전체 재조회 (기존 XML은 superseded/ 아래 보존)
+python -m precedents.fetch_cache --refresh
+
+# 미제공으로 기록된 일련번호 전체 재확인 (복구된 건은 _no_result_ids.txt에서 제거)
+python -m precedents.fetch_cache --recheck-no-result
+
 # 테스트 (100건)
 python -m precedents.fetch_cache --limit 100
 
@@ -145,19 +151,28 @@ python -m precedents.fetch_cache --limit 100
 python -m precedents.fetch_cache --workers 3
 ```
 
-#### 판례 일일 갱신
+#### 판례 주간 갱신 (토요일 11:00 KST)
 
 ```bash
-python -m precedents.update --days 180 --id-overlap 2000 --id-probe-horizon 500 --check-full-list --refresh-recent
+python -m precedents.update --days 730 --id-overlap 2000 --id-probe-horizon 500 --workers 20 --check-full-list --refresh-recent
 ```
 
+`daily-precedent-update.yml` 워크플로우는 러너 부하가 가장 적은 **매주 토요일 11:00 KST(`0 2 * * 6`)**에 실행됩니다.
+기본 조회 기간은 730일(2년)로, 선고 후 6개월에서 1년 이상 지나 사건명·판시사항·판결요지·본문 등이 정정되거나 보강된 판례도 재조회합니다.
 최근 선고일과 일련번호 범위 밖의 판례도 전체 목록과 HEAD의 본문 일련번호를 대조해 찾습니다.
+상세 조회는 `--workers`(기본 20)로 묶음 단위 병렬 수행하며, 변환과 커밋은 선고일자·일련번호 순서로 진행합니다.
 원천이 일치하는 판례가 없다고 명시한 경우에는 미제공 건수에 포함합니다.
 최근 선고분은 매번, 미수록 상태인 과거 미제공 건은 일련번호에 따라 31일에 한 번씩 다시 확인합니다.
 원천 목록과 Git 양쪽에 수록됐지만 캐시에 미제공으로 남은 판례는 매번 일련번호로 다시 조회합니다.
 최근 선고 범위 밖에서는 원문과 일련번호를 확인한 뒤 캐시만 복구하고 기존 Git 본문은 유지합니다.
 상세 XML이 복구됐다면 이전 미제공 기록이 있어도 수록합니다. 잘못된 응답이나 수록 누락은 실행 실패로 처리합니다.
 이미 수록한 판례는 공식 원문을 다시 조회한 경우에만 갱신합니다. 일련번호 탐색 중 발견한 과거 캐시로 최신 본문을 덮어쓰지 않습니다.
+
+2년 이전의 전체 판례 정정분까지 다시 확인하려면 수동 실행의 `refresh_all`(CLI: `--check-full-list --refresh-all`)을,
+미제공 표시된 전체 일련번호를 순환일 전에 일괄 재확인하려면 `recheck_no_result`(CLI: `--check-full-list --recheck-no-result`)를 사용합니다.
+`refresh_all`은 기본 `LAW_API_DAILY_BUDGET=300000` 한도의 70%(210,000건) 안에서 기수록·유효 목록 약 12.6만 건을 재조회하며,
+`recheck_no_result`를 함께 켜면 미제공 약 5.1만 건까지 포함해 약 17.7만 건을 재확인합니다.
+`daily-cache-refresh.yml`에서도 수동 입력 `precedents_only`, `refresh_precedents`, `recheck_precedent_no_result`로 판례 캐시만 단독 재조회할 수 있습니다.
 
 원문 제공이 확인된 판례는 수동 실행의 `retry_ids`에 일련번호를 쉼표로 구분해 입력하면 순환일 전에 재조회합니다.
 CLI에서는 `--check-full-list --retry-ids 619277,619279`를 사용합니다.

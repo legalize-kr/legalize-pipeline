@@ -70,11 +70,33 @@ python -m precedents.fetch_cache --workers 3
 python -m precedents.fetch_cache --limit 100
 ```
 
-### 판례 목록 재사용 (이후 실행)
+### 판례 목록 재사용 및 전체 재조회 (이후 실행)
 
 ```bash
-# all_ids.txt 재사용, 목록 수집 생략 (캐시 확인만 수행)
-python -m precedents.fetch_cache --skip-list  # precedent_ids.json 재사용
+# precedent_ids.json 재사용, 목록 수집 생략 (캐시 확인만 수행)
+python -m precedents.fetch_cache --skip-list
+
+# 이미 캐시된 상세 XML도 API에서 다시 조회 (기존 XML은 superseded/ 아래 보존)
+python -m precedents.fetch_cache --refresh
+
+# _no_result_ids.txt에 기록된 미제공 일련번호 전체 재확인 (복구 건은 자동 제거)
+python -m precedents.fetch_cache --recheck-no-result
+```
+
+### 증분 업데이트 및 전체 정정 반영
+
+정기 실행(`daily-precedent-update.yml`)은 매주 토요일 11:00 KST(`0 2 * * 6`)에 수행됩니다.
+캐시만 단독으로 재조회할 때는 `daily-cache-refresh.yml`의 수동 입력 `precedents_only=true`, `refresh_precedents=true`(필요 시 `recheck_precedent_no_result=true`)를 사용합니다.
+
+```bash
+# 기본 조회 기간(730일) + 전체 목록 대조
+python -m precedents.update --days 730 --id-overlap 2000 --id-probe-horizon 500 --workers 20 --check-full-list --refresh-recent
+
+# 기수록된 전체 판례를 API에서 재조회해 과거 정정·보강분까지 반영
+python -m precedents.update --check-full-list --refresh-recent --refresh-all
+
+# 미제공 일련번호 전체 재확인까지 함께 수행
+python -m precedents.update --check-full-list --refresh-recent --refresh-all --recheck-no-result
 ```
 
 ### 동작

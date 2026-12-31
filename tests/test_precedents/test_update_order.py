@@ -398,7 +398,7 @@ def test_manual_retry_bypasses_old_no_matches_without_widening_the_window(tmp_pa
     ])
     update_mod.main()
     update_mod.main()
-    assert calls == ["101", "102"]
+    assert sorted(calls) == ["101", "102"]
     assert budgets == [2, 0]
     assert update_mod.cache.load_no_result_ids() == {"103"}
     assert set(update_mod._iter_repo_serials(tmp_path)) == {101, 102}
@@ -493,3 +493,269 @@ def test_import_dedup_uses_exact_serial_on_current_branch(tmp_path):
     parsed = {"판례정보일련번호": "123", "선고일자": "20240101"}
     assert commit_precedent("case.md", parsed, cwd=tmp_path)
     assert commit_precedent("case.md", parsed, cwd=tmp_path) is None
+
+
+def test_default_lookback_days_is_730(monkeypatch):
+    import inspect
+
+    assert inspect.signature(update_mod.run).parameters["days"].default == 730
+    captured = {}
+
+    def run_stub(**kwargs):
+        captured.update(kwargs)
+        return {
+            "found": 0,
+            "date_found": 0,
+            "id_window_found": 0,
+            "committed": 0,
+            "no_result": 0,
+            "errors": 0,
+        }
+
+    monkeypatch.setattr(update_mod, "run", run_stub)
+    monkeypatch.setattr(sys, "argv", ["precedents.update"])
+    update_mod.main()
+    assert captured["days"] == 730
+
+
+def test_collect_recent_ids_paginates_with_display_500(monkeypatch):
+    seen_calls = []
+    pages = {
+        1: {
+            "totalCnt": 3,
+            "precedents": [
+                {"판례일련번호": "30", "선고일자": "20240102"},
+                {"판례일련번호": "20", "선고일자": "20240101"},
+            ],
+        },
+        2: {
+            "totalCnt": 3,
+            "precedents": [
+                {"판례일련번호": "9", "선고일자": "20240101"},
+            ],
+        },
+    }
+
+    def search_stub(*, query, page, display, sort, date_range):
+        seen_calls.append((page, display))
+        return pages[page]
+
+    monkeypatch.setattr(update_mod, "search_precedents", search_stub)
+    recent = update_mod._collect_recent_ids(days=730)
+    assert seen_calls == [(1, 500), (2, 500)]
+    assert [item["판례일련번호"] for item in recent] == ["20", "9", "30"]
+
+    with pytest.raises(ValueError, match="non-negative"):
+        update_mod._collect_recent_ids(days=-1)
+
+
+def test_refresh_all_and_recheck_no_result_require_full_list(tmp_path):
+    with pytest.raises(ValueError, match="Full refresh requires"):
+        update_mod.run(output_dir=tmp_path, refresh_all=True)
+    with pytest.raises(ValueError, match="Rechecking all unavailable IDs requires"):
+        update_mod.run(output_dir=tmp_path, recheck_no_result=True)
+
+
+def test_refresh_all_refreshes_published_without_polling_legacy_no_match(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from precedents import api_client
+
+    monkeypatch.setattr(update_mod.cache, "PREC_CACHE_DIR", tmp_path / "cache")
+    monkeypatch.setattr(update_mod, "_collect_recent_ids", lambda days: [])
+    monkeypatch.setattr(update_mod, "fetch_all_ids", lambda **kwargs: ["101", "102"])
+    monkeypatch.setattr(update_mod, "scheduled_rechecks", lambda ids: set())
+    budgets = []
+    monkeypatch.setattr(update_mod, "ensure_headroom", lambda **kw: budgets.append(kw["expected_requests"]))
+    monkeypatch.setattr(update_mod, "record_requests", lambda *a, **kw: None)
+
+    old_xml = _valid_prec_xml("101")
+    new_xml = old_xml.replace("본문".encode(), "정정본문".encode())
+    update_mod.cache.put_detail("101", old_xml)
+    parsed = update_mod.parse_precedent_xml(old_xml)
+    update_mod.reset_path_registry()
+    published = tmp_path / update_mod.get_precedent_path(parsed)
+    published.parent.mkdir(parents=True)
+    published.write_text(update_mod.precedent_to_markdown(parsed), encoding="utf-8")
+
+    update_mod.cache.add_no_result_id("102")
+    update_mod.cache.put_detail("102", "<Law>일치하는 판례가 없습니다.</Law>".encode())
+
+    api_calls = []
+    committed = []
+
+    def request_stub(url, params):
+        api_calls.append(params["ID"])
+        return SimpleNamespace(content=new_xml)
+
+    def commit_stub(path, parsed_doc, *, cwd, skip_dedup=False):
+        committed.append(parsed_doc["판례정보일련번호"])
+        return "newsha"
+
+    monkeypatch.setattr(api_client, "_request", request_stub)
+    monkeypatch.setattr(update_mod, "commit_precedent", commit_stub)
+
+    stats = update_mod.run(
+        output_dir=tmp_path,
+        check_full_list=True,
+        refresh_recent=True,
+        refresh_all=True,
+        recheck_no_result=False,
+        workers=2,
+    )
+
+    assert budgets == [1]
+    assert api_calls == ["101"]
+    assert committed == ["101"]
+    assert stats["committed"] == 1
+    assert stats["covered"] == 1
+    assert stats["unavailable"] == 1
+    assert stats["missing"] == 0
+    assert "정정본문" in published.read_text(encoding="utf-8")
+
+
+def test_recheck_no_result_checks_all_unavailable_and_clears_recovered(tmp_path, monkeypatch):
+    monkeypatch.setattr(update_mod.cache, "PREC_CACHE_DIR", tmp_path / "cache")
+    monkeypatch.setattr(update_mod, "_collect_recent_ids", lambda days: [])
+    monkeypatch.setattr(update_mod, "fetch_all_ids", lambda **kwargs: ["101", "102", "103"])
+    monkeypatch.setattr(update_mod, "scheduled_rechecks", lambda ids: set())
+    monkeypatch.setattr(update_mod, "record_requests", lambda *a, **kw: None)
+    monkeypatch.setattr(update_mod, "commit_precedent", lambda *a, **kw: "sha")
+
+    for serial in ("101", "102", "103"):
+        update_mod.cache.add_no_result_id(serial)
+
+    calls = []
+
+    def detail_stub(prec_id, *, refresh=False):
+        calls.append((prec_id, refresh))
+        if prec_id == "101":
+            return _valid_prec_xml("101")
+        raise update_mod.NoResultError(prec_id, "missing")
+
+    monkeypatch.setattr(update_mod, "get_precedent_detail", detail_stub)
+
+    stats = update_mod.run(
+        output_dir=tmp_path,
+        check_full_list=True,
+        recheck_no_result=True,
+        workers=3,
+    )
+
+    assert sorted(calls) == [("101", True), ("102", True), ("103", True)]
+    assert stats["committed"] == 1
+    assert stats["restored"] == 1
+    assert stats["unavailable"] == 2
+    assert stats["missing"] == 0
+    assert update_mod.cache.load_no_result_ids() == {"102", "103"}
+
+
+def test_concurrent_fetch_preserves_deterministic_commit_order(tmp_path, monkeypatch):
+    import time
+
+    candidates = [
+        {"판례일련번호": "30", "선고일자": "20240102", "_source": "date"},
+        {"판례일련번호": "20", "선고일자": "20240101", "_source": "date"},
+        {"판례일련번호": "10", "선고일자": "20240102", "_source": "date"},
+        {"판례일련번호": "9", "선고일자": "20240101", "_source": "date"},
+    ]
+    delays = {"9": 0.08, "20": 0.05, "10": 0.02, "30": 0.0}
+
+    monkeypatch.setattr(update_mod, "_collect_recent_ids", lambda days: sorted(candidates, key=update_mod._precedent_sort_key))
+    monkeypatch.setattr(update_mod, "_collect_id_window_ids", lambda *a, **kw: [])
+    monkeypatch.setattr(update_mod.cache, "load_no_result_ids", lambda: set())
+
+    def detail_stub(prec_id, *, refresh=False):
+        time.sleep(delays[prec_id])
+        date = "20240101" if prec_id in ("9", "20") else "20240102"
+        return _valid_prec_xml(prec_id, case_no=f"2024다{prec_id}").replace(b"20240101", date.encode())
+
+    committed_order = []
+
+    def commit_stub(path, parsed, *, cwd, skip_dedup=False):
+        committed_order.append(parsed["판례정보일련번호"])
+        return "sha"
+
+    monkeypatch.setattr(update_mod, "get_precedent_detail", detail_stub)
+    monkeypatch.setattr(update_mod, "commit_precedent", commit_stub)
+
+    stats = update_mod.run(output_dir=tmp_path, workers=4)
+    assert stats["committed"] == 4
+    assert committed_order == ["20", "9", "10", "30"]
+
+
+def test_resolve_output_path_reuses_existing_suffixed_file_and_avoids_reverse_order_dupes(tmp_path, monkeypatch):
+    base_rel = "민사/대법원/대법원_2024-01-01_2024다1.md"
+    suffixed_rel = "민사/대법원/대법원_2024-01-01_2024다1_1000.md"
+    suffixed_abs = tmp_path / suffixed_rel
+    suffixed_abs.parent.mkdir(parents=True)
+    suffixed_abs.write_text("---\n판례일련번호: '1000'\n---\n", encoding="utf-8")
+
+    # Case A: unsuffixed absent, suffixed exists for same serial -> reuse suffixed.
+    assert (
+        update_mod._resolve_output_path(
+            base_rel,
+            {"판례정보일련번호": "1000"},
+            tmp_path,
+        )
+        == suffixed_rel
+    )
+
+    # Case B: refresh colliding pair (1000 in X.md, 2000 in X_2000.md) in reverse order.
+    repo = tmp_path / "repo"
+    xml_1000 = _valid_prec_xml("1000", case_no="2024다1")
+    xml_2000 = _valid_prec_xml("2000", case_no="2024다1")
+    p_1000 = update_mod.parse_precedent_xml(xml_1000)
+    p_2000 = update_mod.parse_precedent_xml(xml_2000)
+    base_path = repo / base_rel
+    pair_suffixed_path = repo / "민사/대법원/대법원_2024-01-01_2024다1_2000.md"
+    base_path.parent.mkdir(parents=True)
+    base_path.write_text(update_mod.precedent_to_markdown(p_1000), encoding="utf-8")
+    pair_suffixed_path.write_text(update_mod.precedent_to_markdown(p_2000), encoding="utf-8")
+
+    monkeypatch.setattr(update_mod.cache, "PREC_CACHE_DIR", tmp_path / "cache")
+    monkeypatch.setattr(
+        update_mod,
+        "_collect_recent_ids",
+        lambda days: [
+            {"판례일련번호": "2000", "선고일자": "20240101", "_source": "date"},
+            {"판례일련번호": "1000", "선고일자": "20240102", "_source": "date"},
+        ],
+    )
+    monkeypatch.setattr(update_mod, "fetch_all_ids", lambda **kwargs: ["1000", "2000"])
+    monkeypatch.setattr(update_mod, "record_requests", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        update_mod,
+        "get_precedent_detail",
+        lambda prec_id, *, refresh=False: (
+            xml_1000.replace("본문".encode(), "수정1000".encode())
+            if prec_id == "1000"
+            else xml_2000.replace("본문".encode(), "수정2000".encode())
+        ),
+    )
+    committed_paths = []
+    monkeypatch.setattr(
+        update_mod,
+        "commit_precedent",
+        lambda path, parsed, *, cwd, skip_dedup=False: committed_paths.append(path) or "sha",
+    )
+
+    stats = update_mod.run(
+        output_dir=repo,
+        check_full_list=True,
+        refresh_recent=True,
+        refresh_all=True,
+        workers=2,
+    )
+    assert stats["committed"] == 2
+    assert sorted(committed_paths) == [
+        base_rel,
+        "민사/대법원/대법원_2024-01-01_2024다1_2000.md",
+    ]
+    all_md = sorted(str(p.relative_to(repo)) for p in repo.rglob("*.md"))
+    assert all_md == [
+        base_rel,
+        "민사/대법원/대법원_2024-01-01_2024다1_2000.md",
+    ]
+    assert "수정1000" in base_path.read_text(encoding="utf-8")
+    assert "수정2000" in pair_suffixed_path.read_text(encoding="utf-8")

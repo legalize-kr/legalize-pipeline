@@ -20,6 +20,7 @@ def patch_prec_cache_dir(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(fetch_cache_mod, "PREC_CACHE_DIR", prec_dir)
     monkeypatch.setattr(fetch_cache_mod, "_IDS_PATH", prec_dir / "precedent_ids.json")
     monkeypatch.setattr(fetch_cache_mod, "record_requests", lambda *args, **kwargs: None)
+    monkeypatch.setattr(fetch_cache_mod, "ensure_headroom", lambda *args, **kwargs: None)
 
 
 def _make_search_result(ids: list[str], total: int, page: int = 1) -> dict:
@@ -147,8 +148,93 @@ def test_main_exits_when_detail_fetch_has_errors(monkeypatch):
     monkeypatch.setattr(
         fetch_cache_mod,
         "_fetch_detail_task",
-        lambda prec_id, counter, no_result_ids=None: counter.inc("errors"),
+        lambda prec_id, counter, no_result_ids=None, **_kwargs: counter.inc("errors"),
     )
 
     with pytest.raises(SystemExit, match="precedent detail fetch failed: errors=1"):
         fetch_cache_mod.main()
+
+
+def test_fetch_detail_task_refresh_bypasses_cache():
+    prec_cache.put_detail("123", b"<old/>")
+    counter = Counter()
+
+    with patch("precedents.fetch_cache.get_precedent_detail", return_value=b"<new/>") as mock_api:
+        fetch_cache_mod._fetch_detail_task("123", counter, refresh=True)
+
+    mock_api.assert_called_once_with("123", refresh=True)
+    snap = counter.snapshot_all()
+    assert snap["fetched"] == 1
+    assert snap["api_requests"] == 1
+    assert snap.get("cached", 0) == 0
+
+
+def test_fetch_detail_task_recheck_no_result_restores_and_keeps_missing():
+    from precedents.api_client import NoResultError
+
+    counter = Counter()
+    no_result = {"777", "888"}
+    restored: set[str] = set()
+    prec_cache.add_no_result_id("777")
+    prec_cache.add_no_result_id("888")
+
+    def api_stub(prec_id, *, refresh=False):
+        assert refresh is True
+        if prec_id == "777":
+            return b"<PrecService/>"
+        raise NoResultError(prec_id, "still missing")
+
+    with patch("precedents.fetch_cache.get_precedent_detail", side_effect=api_stub):
+        fetch_cache_mod._fetch_detail_task(
+            "777", counter, no_result, recheck_no_result=True, restored_ids=restored
+        )
+        fetch_cache_mod._fetch_detail_task(
+            "888", counter, no_result, recheck_no_result=True, restored_ids=restored
+        )
+
+    assert restored == {"777"}
+    snap = counter.snapshot_all()
+    assert snap["fetched"] == 1
+    assert snap["restored"] == 1
+    assert snap["no_result"] == 1
+    assert snap["api_requests"] == 2
+    assert prec_cache.load_no_result_ids() == {"777", "888"}
+
+
+def test_main_refresh_and_recheck_budget_and_clear(monkeypatch):
+    from precedents.api_client import NoResultError
+
+    fetch_cache_mod._IDS_PATH.write_text(
+        json.dumps({"ids": ["101", "102", "103"], "total": 3}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    prec_cache.put_detail("101", b"<PrecService/>")
+    prec_cache.add_no_result_id("102")
+    prec_cache.add_no_result_id("103")
+
+    budgets = []
+    recorded = []
+    calls = []
+
+    monkeypatch.setattr(fetch_cache_mod, "ensure_headroom", lambda **kw: budgets.append(kw["expected_requests"]))
+    monkeypatch.setattr(fetch_cache_mod, "record_requests", lambda count, **kw: recorded.append(count))
+
+    def api_stub(prec_id, *, refresh=False):
+        calls.append((prec_id, refresh))
+        if prec_id == "103":
+            raise NoResultError(prec_id, "missing")
+        return b"<PrecService/>"
+
+    monkeypatch.setattr(fetch_cache_mod, "get_precedent_detail", api_stub)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["precedents.fetch_cache", "--skip-list", "--refresh", "--recheck-no-result", "--workers", "2"],
+    )
+
+    fetch_cache_mod.main()
+
+    assert budgets == [3]
+    assert recorded == [3]
+    assert sorted(calls) == [("101", True), ("102", True), ("103", True)]
+    assert prec_cache.load_no_result_ids() == {"103"}

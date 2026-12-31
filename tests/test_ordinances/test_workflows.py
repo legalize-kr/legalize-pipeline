@@ -37,10 +37,19 @@ def test_daily_cache_refresh_resumes_bounded_ordinance_history_backfill():
         "ordinance_max_new_details"
     ]
     assert ordinance_input["default"] == "20000"
+    assert workflow["on"]["workflow_dispatch"]["inputs"]["refresh_precedents"]["default"] == "false"
+    assert workflow["on"]["workflow_dispatch"]["inputs"]["recheck_precedent_no_result"]["default"] == "false"
+    assert workflow["on"]["workflow_dispatch"]["inputs"]["precedents_only"]["default"] == "false"
+    steps_by_id = {step["id"]: step for step in workflow["jobs"]["refresh"]["steps"] if "id" in step}
+    for step_id in ("fetch_laws", "fetch_admrules", "fetch_ordinances"):
+        assert steps_by_id[step_id]["if"] == "${{ inputs.precedents_only != true }}"
+    assert "if" not in steps_by_id["fetch_precedents"]
     assert (
         'python -m ordinances.fetch_cache --history --display 500 --max-new-details "$ORDINANCE_MAX_NEW_DETAILS"'
         in text
     )
+    assert "--refresh" in text
+    assert "--recheck-no-result" in text
     for step_id in ("fetch_laws", "fetch_precedents", "fetch_admrules", "fetch_ordinances"):
         assert f"id: {step_id}\n        continue-on-error: true" in text
         assert f"steps.{step_id}.outcome" in text
@@ -81,10 +90,23 @@ def test_daily_precedent_update_verifies_full_list_before_push():
     text = Path(".github/workflows/daily-precedent-update.yml").read_text(encoding="utf-8")
     assert text.index("python -m precedents.update") < text.index("--check-full-list") < text.index("git push")
     assert "--refresh-recent" in text
+    assert "--refresh-all" in text
+    assert "--recheck-no-result" in text
+    assert '--workers "$WORKERS"' in text
     workflow = yaml.load(text, Loader=yaml.BaseLoader)
-    assert workflow["on"]["workflow_dispatch"]["inputs"]["retry_ids"]["default"] == ""
+    assert workflow["on"]["schedule"] == [{"cron": "0 2 * * 6"}]
+    inputs = workflow["on"]["workflow_dispatch"]["inputs"]
+    assert inputs["days"]["default"] == "730"
+    assert inputs["retry_ids"]["default"] == ""
+    assert inputs["refresh_all"]["default"] == "false"
+    assert inputs["recheck_no_result"]["default"] == "false"
+    assert inputs["workers"]["default"] == "20"
+    assert workflow["jobs"]["update"]["timeout-minutes"] == "360"
     step = next(s for s in workflow["jobs"]["update"]["steps"] if s["name"] == "Run precedent update")
     assert step["env"]["RETRY_IDS"] == "${{ inputs.retry_ids }}"
+    assert step["env"]["REFRESH_ALL"] == "${{ inputs.refresh_all }}"
+    assert step["env"]["RECHECK_NO_RESULT"] == "${{ inputs.recheck_no_result }}"
+    assert step["env"]["WORKERS"] == "${{ inputs.workers || '20' }}"
     assert '--retry-ids "$RETRY_IDS"' in step["run"]
 
 

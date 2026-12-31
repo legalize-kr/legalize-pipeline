@@ -2,13 +2,13 @@ name: Daily Precedents Update
 
 on:
   schedule:
-    - cron: '0 11 * * *' # 20:00 KST (UTC+9)
+    - cron: '0 2 * * 6' # Saturday 11:00 KST (02:00 UTC)
   workflow_dispatch:
     inputs:
       days:
-        description: 'Lookback days'
+        description: 'Lookback days (default: 730)'
         required: false
-        default: '180'
+        default: '730'
       id_overlap:
         description: 'ID overlap below current max 판례일련번호'
         required: false
@@ -22,6 +22,21 @@ on:
         type: string
         required: false
         default: ''
+      refresh_all:
+        description: 'Re-fetch all listed precedents from the API to catch older upstream edits'
+        type: boolean
+        required: false
+        default: false
+      recheck_no_result:
+        description: 'Re-check all listed IDs recorded in _no_result_ids.txt instead of the 31-day rotation'
+        type: boolean
+        required: false
+        default: false
+      workers:
+        description: 'Concurrent detail fetch workers'
+        type: string
+        required: false
+        default: '20'
 
 permissions:
   contents: write
@@ -41,7 +56,7 @@ env:
 jobs:
   update:
     runs-on: self-hosted
-    timeout-minutes: 120
+    timeout-minutes: 360
 
     steps:
       - name: Checkout precedent repo
@@ -85,15 +100,27 @@ jobs:
         env:
           LAW_OC: ${{ secrets.LAW_OC }}
           RETRY_IDS: ${{ inputs.retry_ids }}
+          REFRESH_ALL: ${{ inputs.refresh_all }}
+          RECHECK_NO_RESULT: ${{ inputs.recheck_no_result }}
+          WORKERS: ${{ inputs.workers || '20' }}
         run: |
           . "$WORKSPACE_ROOT/.venv/bin/activate"
+          extra_args=()
+          if [ "$REFRESH_ALL" = "true" ]; then
+            extra_args+=(--refresh-all)
+          fi
+          if [ "$RECHECK_NO_RESULT" = "true" ]; then
+            extra_args+=(--recheck-no-result)
+          fi
           python -m precedents.update \
-            --days ${{ inputs.days || '180' }} \
+            --days ${{ inputs.days || '730' }} \
             --id-overlap ${{ inputs.id_overlap || '2000' }} \
             --id-probe-horizon ${{ inputs.id_probe_horizon || '500' }} \
+            --workers "$WORKERS" \
             --check-full-list \
             --retry-ids "$RETRY_IDS" \
-            --refresh-recent
+            --refresh-recent \
+            ${extra_args[@]+"${extra_args[@]}"}
 
       - name: Validate filename byte-length invariant (NAME_MAX)
         working-directory: ${{ env.PRECEDENT_KR_REPO }}
