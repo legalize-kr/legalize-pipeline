@@ -71,6 +71,18 @@ def test_run_imports_only_uncommitted_current_serials(tmp_path, monkeypatch):
     assert imported == ["2"]
 
 
+def test_daily_admrule_requests_share_the_same_throttle():
+    workflows = Path(__file__).parents[2] / ".github/workflows"
+    for name, job, step_id in [
+        ("daily-admrule-update.yml", "update", "update"),
+        ("daily-cache-refresh.yml", "refresh", "fetch_admrules"),
+    ]:
+        steps = yaml.safe_load((workflows / name).read_text())["jobs"][job]["steps"]
+        step = next(step for step in steps if step.get("id") == step_id)
+        assert "python -m admrules." in step["run"]
+        assert step["env"]["LAW_API_REQUEST_DELAY_SECONDS"] == "0.2"
+
+
 def test_daily_withheld_publication_fails_after_upload(tmp_path):
     from admrules.weekend import git
 

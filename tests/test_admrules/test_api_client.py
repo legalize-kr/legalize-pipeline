@@ -1,5 +1,9 @@
 """Tests for admrules/api_client.py."""
 
+from xml.etree import ElementTree
+
+import pytest
+
 from admrules import api_client
 
 
@@ -53,9 +57,43 @@ def test_search_admrules_history_uses_nw_2(monkeypatch):
     api_client.search_admrules(history=True)
 
 
+def test_search_rechecks_the_same_page_without_logging_the_query(monkeypatch, caplog):
+    seen, extra = [], []
+    monkeypatch.setattr(api_client, "record_requests", lambda n, **kw: extra.append(n))
+    monkeypatch.setattr(api_client, "sleep", lambda _: None)
+
+    def request(url, params):
+        seen.append(dict(params))
+        if len(seen) == 1:
+            return Response(b"<AdmRulSearch>")
+        return Response(b"<AdmRulSearch><totalCnt>100</totalCnt><page>2</page></AdmRulSearch>")
+
+    monkeypatch.setattr(api_client, "_request", request)
+    assert api_client.search_admrules(query="private-query", page=2, history=True)["page"] == 2
+    assert len(seen) == 2 and seen[0] == seen[1] and extra == [1]
+    assert "page=2" in caplog.text and "nw=2" in caplog.text and "private-query" not in caplog.text
+
+
+def test_html_quotes_are_only_accepted_in_the_matching_keyword_echo(monkeypatch):
+    query = "자율기구 \u2018동포체류통합과\u2019"
+    echo = "자율기구 &lsquo;동포체류통합과&rsquo;"
+    xml = (f"<AdmRulSearch><키워드>{echo}</키워드><totalCnt>1</totalCnt><page>1</page>"
+           f"<admrul><행정규칙명><![CDATA[{echo}]]></행정규칙명></admrul></AdmRulSearch>").encode()
+    monkeypatch.setattr(api_client, "record_requests", lambda *args, **kw: None)
+    monkeypatch.setattr(api_client, "sleep", lambda _: None)
+    monkeypatch.setattr(api_client, "_request", lambda *args: Response(xml))
+    assert api_client.search_admrules(query=query)["admrules"][0]["행정규칙명"] == echo
+    with pytest.raises(ElementTree.ParseError):
+        api_client.search_admrules(query="unrelated")
+    xml = xml.replace(b"<![CDATA[", b"").replace(b"]]>", b"")
+    with pytest.raises(ElementTree.ParseError):
+        api_client.search_admrules(query=query)
+
+
 def test_get_admrule_detail_uses_cache(monkeypatch):
-    monkeypatch.setattr(api_client.cache, "get_detail", lambda serial: b"<cached />")
-    assert api_client.get_admrule_detail("123") == b"<cached />"
+    cached = b"<AdmRulService><ID>123</ID></AdmRulService>"
+    monkeypatch.setattr(api_client.cache, "get_detail", lambda serial: cached)
+    assert api_client.get_admrule_detail("123") == cached
 
 
 def test_get_admrule_detail_fetches_and_caches(monkeypatch):
@@ -103,7 +141,6 @@ def test_search_admrules_raises_api_error(monkeypatch):
 
 
 def test_search_rejects_wrong_root_and_page(monkeypatch):
-    import pytest
     for content in [b"<html />", b"<AdmRulSearch><totalCnt>1</totalCnt><page>2</page></AdmRulSearch>"]:
         monkeypatch.setattr(api_client, "_request", lambda *args: Response(content))
         with pytest.raises(RuntimeError):
@@ -111,7 +148,8 @@ def test_search_rejects_wrong_root_and_page(monkeypatch):
 
 
 def test_refresh_fetches_new_detail_instead_of_stale_status(monkeypatch):
-    monkeypatch.setattr(api_client.cache, "get_detail", lambda serial: b"<cached />")
+    cached = "<AdmRulService><ID>123</ID><현행여부>N</현행여부></AdmRulService>".encode()
+    monkeypatch.setattr(api_client.cache, "get_detail", lambda serial: cached)
     monkeypatch.setattr(api_client, "_request", lambda *args: Response(b"<AdmRulService><ID>123</ID></AdmRulService>"))
     stored = []
     monkeypatch.setattr(api_client.cache, "put_detail", lambda *args: stored.append(args))

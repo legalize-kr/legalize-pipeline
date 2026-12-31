@@ -156,6 +156,7 @@ jobs:
         working-directory: ${{ env.PIPELINE_REPO }}
         env:
           LAW_OC: ${{ secrets.LAW_OC }}
+          LAW_API_REQUEST_DELAY_SECONDS: '0.2'
         run: |
           . "$WORKSPACE_ROOT/.venv/bin/activate"
           python -m admrules.fetch_cache --published-repo "$GITHUB_WORKSPACE/LEGALIZE-KR-WORKSPACE-ROOT/admrule-kr"

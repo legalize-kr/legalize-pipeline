@@ -213,7 +213,7 @@ LEGALIZE-KR-WORKSPACE-ROOT/
     precedent/{판례일련번호}.xml  # 판례 상세 API XML
     precedent/superseded/{판례일련번호}/  # 원문 갱신 전 XML
     admrule/{행정규칙일련번호}.xml  # 행정규칙 연혁 상세 XML
-    admrule/superseded/{일련번호}/  # 발령의 ID 정정 전 원본 XML
+    admrule/superseded/{일련번호}/  # ID 정정 또는 캐시 복구 전 XML
     ordinance/{자치법규ID}.xml          # 기존 현행 자치법규 상세 XML
     ordinance/history/{자치법규일련번호}.xml  # 자치법규 연혁 상세 XML
     ordinance/ordinance_history_entries.json  # nw=2 전체 연혁 목록

@@ -115,6 +115,123 @@ def test_full_snapshot_rechecks_malformed_detail_before_writing_cache(server, tm
     assert "제1조 본문" not in caplog.text and "OC=" not in caplog.text
 
 
+def test_repeated_malformed_current_xml_can_recover_the_exact_listing(server, tmp_path, caplog):
+    replies, calls, history, current, _ = server
+    history[:] = current
+    original = detail("2", live="Y")
+    cache.put_detail("2", original)
+    damaged = original.replace(b"<![CDATA[", b"\n" * 1351 + b"  \x01<![CDATA[")
+    replies["2"] = [damaged]
+    confirmed = original.replace("제1조".encode(), "제2조".encode())
+    replies["72"] = [confirmed]
+
+    fetch_cache.refresh(published_repo=tmp_path, workers=1, skip_quota_check=True, verify_current=True)
+
+    assert calls == {"2": 2, "72": 1}
+    assert cache.get_detail("2") == confirmed
+    assert snapshot.load_current_snapshot()["rules"] == {"72": "2"}
+    assert "position=(1352, 2)" in caplog.text and "format=xml" in caplog.text
+    assert "ID=2" in caplog.text and "LID=72" in caplog.text and "제1조 본문" not in caplog.text
+
+
+def test_joint_issuance_recovers_first_pair_and_preserves_detail_whitespace(server):
+    replies, calls, *_ = server
+    listing = dict(row("2", "현행"), 소관부처명="국무총리,법무부", 발령번호="31,20")
+    alternate = detail("2", live="Y").replace("규칙 2<".encode(), "규칙 2 <".encode())
+    replies["2"] = [b"<AdmRulService>"]
+    replies["72"] = [alternate]
+    assert api_client.get_admrule_detail("2", listing=listing) == alternate
+    assert calls == {"2": 2, "72": 1} and cache.get_detail("2") == alternate
+
+
+@pytest.mark.parametrize("agencies,numbers,title", [
+    ("법무부,국무총리", "31,20", "규칙 2"), ("국무총리,법무부", "20,31", "규칙 2"),
+    ("법무부,국무총리", "20,31", "규칙 2"), ("국무총리", "31,20", "규칙 2"),
+    ("국무총리,법무부", "31", "규칙 2"), ("국무총리,", "31,20", "규칙 2"),
+    ("국무총리,법무부", "31, ", "규칙 2"), ("국무총리,법무부", "31,20", "규칙2"),
+])
+def test_joint_issuance_rejects_unconfirmed_listing(server, agencies, numbers, title):
+    replies, calls, *_ = server
+    listing = dict(row("2", "현행"), 소관부처명=agencies, 발령번호=numbers, 행정규칙명=title)
+    previous = detail("2")
+    cache.put_detail("2", previous)
+    replies["2"] = [b"<AdmRulService>"]
+    replies["72"] = [detail("2", live="Y")]
+    with pytest.raises(ElementTree.ParseError):
+        api_client.get_admrule_detail("2", refresh=True, listing=listing)
+    assert calls == {"2": 2, "72": 1} and cache.get_detail("2") == previous
+
+
+@pytest.mark.parametrize("alternate", [
+    NO_RESULT, detail("2", live="N"), detail("2", live="Y").replace(b">2<", b">3<"),
+    detail("2", live="Y").replace(b"19950501", b"19950502"),
+    detail("2", live="Y").replace("제1조 본문".encode(), b""), b"<AdmRulService>",
+], ids=["absent", "non-current", "different-serial", "date", "empty-body", "malformed"])
+def test_malformed_xml_requires_confirmed_current_detail(server, tmp_path, alternate):
+    replies, calls, history, current, _ = server
+    history[:] = current
+    previous = detail("2", live="Y")
+    cache.put_detail("2", previous)
+    snapshot.write_current_snapshot(current, history_entries=history)
+    saved = (cache.CACHE_DIR / snapshot.SNAPSHOT_NAME).read_bytes()
+    replies["2"] = [b"<AdmRulService>"]
+    replies["72"] = [alternate]
+    with pytest.raises((ElementTree.ParseError, api_client.SourceChanged)) as exc:
+        fetch_cache.refresh(published_repo=tmp_path, workers=1, skip_quota_check=True, verify_current=True)
+    assert not isinstance(exc.value, api_client.NoResultError)
+    assert calls["72"] and cache.get_detail("2") == previous
+    assert (cache.CACHE_DIR / snapshot.SNAPSHOT_NAME).read_bytes() == saved
+
+
+@pytest.mark.parametrize("retry", [
+    detail("2", live="Y").replace(b">72<", b">73<"),
+    detail("2", live="Y").replace("제1조 본문".encode(), b""),
+], ids=["different-rule", "empty-body"])
+def test_parseable_retry_cannot_overwrite_a_valid_current_detail(server, retry):
+    replies, calls, *_ = server
+    original = detail("2", live="Y")
+    cache.put_detail("2", original)
+    replies["2"] = [b"<AdmRulService>", retry]
+    with pytest.raises(RuntimeError):
+        api_client.get_admrule_detail("2", refresh=True, listing=row("2", "현행"))
+    assert calls == {"2": 2} and cache.get_detail("2") == original
+
+
+@pytest.mark.parametrize("status", ["현행", "연혁"])
+@pytest.mark.parametrize("bad", [
+    b"<AdmRulService>truncated", PAGE, NO_RESULT, detail("3", live="Y"),
+], ids=["truncated", "html", "no-result", "wrong-serial"])
+def test_invalid_cached_detail_is_refetched_and_preserved(server, status, bad):
+    replies, calls, *_ = server
+    cache.put_detail("2", bad)
+    counts = fetch_cache.fetch_details([row("2", status)], workers=1, refresh_current=True)
+    assert counts.snapshot() == (0, 1, 0)
+    assert cache.get_detail("2") == replies["2"][0] and calls == {"2": 1}
+    saved = cache.CACHE_DIR / "superseded" / "2" / (hashlib.sha256(bad).hexdigest() + ".xml")
+    assert saved.read_bytes() == bad
+
+
+def test_malformed_cached_detail_is_not_replaced_by_a_different_rule(server):
+    replies, _, *_ = server
+    bad = b"<AdmRulService>"
+    cache.put_detail("2", bad)
+    replies["2"] = [detail("2", live="Y").replace(b">72<", b">73<")]
+    counts = fetch_cache.fetch_details([row("2", "현행")], workers=1, refresh_current=True)
+    assert counts.snapshot()[2] == 1
+    assert cache.get_detail("2") == bad and not checkpoint.get_processed_serials()
+
+
+@pytest.mark.parametrize("bad", [
+    b'<?xml version="1.0" encoding="unsupported"?><x/>', b"<x>\xff\0</x>",
+    b'<?xml version="1.0" encoding="unsupported"?><html/>',
+])
+def test_invalid_response_encoding_uses_the_same_xml_recheck(server, bad):
+    replies, calls, *_ = server
+    replies["2"] = [bad, detail("2")]
+    assert api_client.get_admrule_detail("2") == detail("2")
+    assert calls["2"] == 2
+
+
 @pytest.mark.parametrize("second,error", [
     (b"<AdmRulService>", ElementTree.ParseError),
     (detail("3"), RuntimeError),

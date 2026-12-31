@@ -153,7 +153,7 @@ def test_unresolved_duplicates_preserve_snapshot_and_tree(tmp_path, monkeypatch,
     last_serial = rows[-1].findtext("행정규칙일련번호")
 
     def broken(url, params):
-        if failure == "no_result" and "LID" in params:
+        if failure in {"no_result", "malformed_xml"} and "LID" in params:
             return SimpleNamespace(content="<Law>일치하는 행정규칙이 없습니다</Law>".encode())
         response = request(url, params)
         if "ID" not in params:
@@ -211,7 +211,9 @@ def test_unresolved_duplicates_preserve_snapshot_and_tree(tmp_path, monkeypatch,
         assert validate_current_snapshot(repo, path) == []
 
 
-def test_duplicate_current_probe_can_recover_the_same_listed_serial(duplicate_source, monkeypatch):
+@pytest.mark.parametrize("unavailable", ["<Law>일치하는 행정규칙이 없습니다.</Law>".encode(), b"<AdmRulService>"],
+                         ids=["no-result", "malformed"])
+def test_duplicate_current_probe_can_recover_the_same_listed_serial(duplicate_source, monkeypatch, unavailable):
     source, _ = duplicate_source
     serial = "2100000286966"
     raw = (source / f"{serial}.xml").read_bytes()
@@ -219,7 +221,7 @@ def test_duplicate_current_probe_can_recover_the_same_listed_serial(duplicate_so
 
     def briefly_unavailable(url, params):
         if params.get("ID") == serial:
-            return SimpleNamespace(content="<Law>일치하는 행정규칙이 없습니다.</Law>".encode())
+            return SimpleNamespace(content=unavailable)
         if params.get("LID") == "2088530":
             return SimpleNamespace(content=raw)
         return request(url, params)

@@ -17,12 +17,12 @@ from .api_client import (
     NoResultError,
     SourceChanged,
     UpstreamXMLFailure,
+    _cached_detail_root,
     _live_detail,
     get_admrule_detail,
     search_admrules,
 )
 from .config import ADMRULE_TYPES, CONCURRENT_WORKERS, VALID_ADMRULE_TYPES
-from .detail_xml import parse_detail
 from .git_engine import committed_serials
 
 logger = logging.getLogger(__name__)
@@ -141,12 +141,11 @@ def _fetch_detail_task(serial_no: str, counter: Counter, refresh_current: bool =
     refresh = force_refresh and cached is not None
     if cached is not None and not refresh:
         if refresh_current:
-            root = parse_detail(cached)
-            refresh = root.findtext(".//현행여부", "").strip().upper() == "N"
+            root = _cached_detail_root(serial_no, cached)
+            refresh = root is None or root.findtext(".//현행여부", "").strip().upper() == "N"
         elif listing and listing.get("현행연혁구분") == "연혁" and listing.get("행정규칙ID"):
-            root = parse_detail(cached)
-            refresh = (root.findtext(".//행정규칙ID") != listing["행정규칙ID"]
-                       or (root.findtext(".//행정규칙일련번호") or root.findtext(".//ID")) != serial_no)
+            root = _cached_detail_root(serial_no, cached)
+            refresh = root is None or root.findtext(".//행정규칙ID") != listing["행정규칙ID"]
         if not refresh:
             counter.inc("cached")
             return

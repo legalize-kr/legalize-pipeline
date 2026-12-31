@@ -17,6 +17,10 @@ Scope:
 The default fetch omits `knd` and collects all rule types with `nw=2`.
 An explicit `--knd` restricts a probe to the requested types.
 The collector rejects incomplete pages, duplicate serials within a query, and changing totals.
+If a search page contains malformed XML, the collector requests that page once more.
+The service sometimes echoes single quotation marks as `&lsquo;` and `&rsquo;`.
+Only the exact `키워드` echo of the supplied query can use this spelling.
+The collector leaves every result field untouched and parses the entire response strictly.
 A full successful fetch moves XML absent from both lists and the verified current selection into `admrule/retired/` after saving the selection.
 Python and Rust retain this XML in publication history. Active XML takes precedence for duplicate serials.
 The cache analyzer includes archived XML with the same precedence.
@@ -59,14 +63,23 @@ and [2100000001016](https://www.law.go.kr/LSW/admRulLsInfoR.do?admRulSeq=2100000
 The detail API returned only an error page. There were no source XML bytes
 to repair locally. This differs from NUL bytes inside an otherwise available annex.
 
-If a detail response cannot be parsed, the collector logs the lookup identifier, parser position, byte count and SHA-256.
-It requests the same detail once more and validates the new response before caching it.
-A second malformed response stops the check. A subsequent no-match or upstream error page cannot confirm withdrawal.
+When XML parsing fails, the collector logs the lookup identifier or page, parser position if available,
+byte count, SHA-256, apparent response format and error code. It omits the response text and search term.
+It retries the same detail once. If both responses are malformed for a listed current revision,
+it can use the rule ID lookup below. A historical revision or an unconfirmed alternative still fails.
+A subsequent no-match or upstream error page cannot confirm withdrawal.
+
+If a cached detail fails parsing, has the wrong root element or belongs to another serial, the collector requests it again.
+It preserves the invalid bytes under `admrule/superseded/{serial}/` before storing the verified response.
+A different rule identity or loss of a previously available current body blocks replacement.
 
 The collector handles an explicit no-match XML response separately.
 It waits and requests the same serial again. A valid second response follows the normal validation and cache path.
 After two explicit no-matches for a listed serial, the collector can query the [detail API](https://open.law.go.kr/LSO/openApi/guideResult.do?htmlName=admrulInfoGuide) by rule ID (`LID`).
 It accepts only a current detail with content, the requested serial, the same rule ID and issue date, and matching issue metadata from the listing.
+The comparison ignores surrounding whitespace without changing the stored XML.
+For a joint issuance the two lists of agencies and numbers must have equal lengths and no empty values.
+The agency and issue number in the detail must match the first pair in the listing.
 A different revision cannot populate the requested serial's cache or checkpoint.
 If either inventory still lists an unresolved revision, the collector reads both lists again and forces a live check of each disputed serial still present.
 It waits 30 seconds before restarting and allows one further restart after 30 minutes for a repeated missing serial or 90 seconds for a different one.
@@ -170,6 +183,7 @@ The full check reads both lists, fetches missing historical XML and verifies eve
 It checks the request budget for uncached details and current rows after pagination. Current status disagreements reflect the refreshed detail.
 The administrative rule and cache refresh workflows use the same daily ledger and 300,000-request budget. Both reserve 30% headroom. This is an operational limit, not a published service quota.
 Each live detail request counts once per HTTP attempt, including retries and no-match confirmations. Cache hits do not consume this budget.
+Both workflows space administrative rule requests at least 0.2 seconds apart across workers to limit connection bursts during full verification.
 The job retries incremental publication against the verified inventory. If the comparison still fails, it builds a separate candidate immediately and reports the differences from that second comparison. A failed source check stops the job before candidate creation.
 Both paths reject unexplained gaps in the verified inventory. Only unpublished, non-current revisions recorded in `unresolved_history` for a confirmed upstream XML error can await a later fetch. Every other new serial must produce a revision.
 The cache and publication jobs share a full checkout. Before cloning, the builder rejects shallow history and checks for missing objects. It refetches the exact published revision without a filter if a previous partial checkout omitted historical blobs. A second inventory must confirm completeness.
