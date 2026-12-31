@@ -605,12 +605,60 @@ def test_restored_earlier_issue_can_be_confirmed_after_a_list_restart(server, tm
     assert calls == {"2": 4, "72": 2, "1": 1, "규칙 2": 1}
 
 
+@pytest.mark.parametrize("fault", [None, "generation", "history", "number", "other-list", "duplicate",
+                                   "truncated", "stale", "body", "title"])
+def test_restoration_from_a_cache_older_than_the_intervening_issue(server, tmp_path, monkeypatch, fault):
+    listed, earlier, restored = _restored_rule(server)
+    replies, calls, history, current, _ = server
+    earlier = earlier.replace(b">N<", b">Y<")
+    if fault == "stale":
+        earlier = earlier.replace(b"20010611", b"20230605")
+    if fault == "body":
+        earlier = earlier.replace("본문".encode(), "변경".encode())
+    if fault == "title":
+        replies["규칙 2"] = [restored + b" "]
+    cache.put_detail("1", earlier)
+    previous = snapshot.write_current_snapshot(current, history_entries=history)
+    # The cached Y predates both the later issue and the earlier one's transition to history.
+    old = {**history[0], "생성일자": "20230605"}
+    rows = [old, current[0].copy()]
+    if fault == "generation":
+        old["생성일자"] = "20230604"
+    if fault == "history":
+        old["현행연혁구분"] = "현행"
+    if fault == "number":
+        old["발령번호"] = "26"
+    if fault == "other-list":
+        rows[1]["행정규칙일련번호"] = "3"
+    if fault == "duplicate":
+        rows.append(old)
+
+    def search(*, query, history):
+        assert history and query == "규칙 2"
+        return {"totalCnt": len(rows) + (fault == "truncated"), "admrules": rows}
+
+    monkeypatch.setattr(api_client, "search_admrules", search)
+    if fault:
+        with pytest.raises(api_client.NoResultError):
+            fetch_cache.refresh(published_repo=tmp_path, workers=1, verify_current=True, skip_quota_check=True)
+        assert snapshot.load_current_snapshot() == previous
+        assert cache.get_detail("1") == earlier and cache.get_detail("2") == listed
+        assert not list(cache.superseded_details("1"))
+        return
+    for full in (True, False):
+        fetch_cache.refresh(published_repo=tmp_path, workers=1, verify_current=full, skip_quota_check=True)
+        assert snapshot.load_current_snapshot()["rules"] == {"72": "1"}
+        assert cache.get_detail("1") == restored and cache.get_detail("2") == listed
+        assert list(cache.superseded_details("1")) == [earlier]
+    assert calls == {"2": 4, "1": 2, "72": 2, "규칙 2": 2}
+
+
 @pytest.mark.parametrize("fault", [
     "unpublished", "stale", "future", "missing-date", "different-id", "title-lookup", "serial-lookup",
     "body-change", "repeal", "already-current", "no-proof", "agency", "unknown-status", "malformed",
     "missing-title", "bad-archive", "changed-list", "ambiguous-flag", "missing-listed-date",
 ])
-def test_unverified_earlier_issue_cannot_replace_a_listed_revision(server, tmp_path, fault):
+def test_unverified_earlier_issue_cannot_replace_a_listed_revision(server, tmp_path, monkeypatch, fault):
     listed, earlier, restored = _restored_rule(server)
     replies, _, history, current, published = server
     if fault == "unpublished":
@@ -634,6 +682,8 @@ def test_unverified_earlier_issue_cannot_replace_a_listed_revision(server, tmp_p
             history[0]["행정규칙ID"] = "73"
     if fault in {"already-current", "unknown-status", "no-proof"}:
         earlier = restored if fault == "no-proof" else earlier.replace(b">N<", b">Y<" if fault == "already-current" else b">?<")
+    if fault == "already-current":
+        monkeypatch.setattr(api_client, "search_admrules", lambda **kw: {"totalCnt": len(history), "admrules": history})
     if fault == "malformed":
         replies["2"] = [b"<AdmRulService>"]
     if fault == "bad-archive":

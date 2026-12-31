@@ -132,7 +132,11 @@ serial (`ID`) and title (`LM`). Both issues must be published, with the same
 rule ID, title, agency and type. The earlier issue must have earlier issue
 and effective dates. Its previous XML must match byte for byte except for
 `현행여부` changing from `N` to `Y` and a generation date newer than both
-originals and no later than the observation date. The collector preserves the
+originals and no later than the observation date. A cached `Y` from before the
+listed revision's generation date can miss that entire transition. In that
+case only the generation date may differ, and a complete title search of the
+history must pair the two issuances on the listing's generation date, with
+the earlier one marked historical and the later one current. The collector preserves the
 prior bytes under `superseded/` and records `restored_current_revision`.
 It rechecks the original listing and the evidence on later runs. A different
 current tree still requires a separate rebuild. Both issue events remain intact.
