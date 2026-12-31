@@ -44,9 +44,10 @@ class SourceChanged(RuntimeError):
 class NoResultError(SourceChanged):
     """Raised when the detail endpoint explicitly reports no matching rule."""
 
-    def __init__(self, message: str = "", serials: set[str] | None = None):
+    def __init__(self, message: str = "", serials: set[str] | None = None, *, replacement: bytes | None = None):
         super().__init__(message)
         self.serials = serials or set()
+        self.replacement = replacement
 
 
 class UpstreamXMLFailure(RuntimeError):
@@ -248,7 +249,7 @@ def _matches_issuance(root: ElementTree.Element, listing: dict) -> bool:
     return not listing.get("발령번호") or numbers[0] == root.findtext(".//발령번호", "").strip()
 
 
-def _listed_current_detail(serial_no: str, listing: dict | None) -> bytes | None:
+def _listed_current_detail(serial_no: str, listing: dict | None, *, no_match: bool = False) -> bytes | None:
     # LID identifies the rule. Its current issuance must match the requested one.
     if (not listing or listing.get("행정규칙일련번호") != serial_no
             or not listing.get("행정규칙ID") or not listing.get("발령일자")):
@@ -257,7 +258,12 @@ def _listed_current_detail(serial_no: str, listing: dict | None) -> bytes | None
     if raw is None:
         return None
     root = parse_detail(raw)
-    if root.findtext(".//행정규칙일련번호") != serial_no or not _matches_issuance(root, listing):
+    if not _matches_issuance(root, listing):
+        return None
+    if root.findtext(".//행정규칙일련번호") != serial_no:
+        # Only a snapshot recheck can verify a reissue. Never substitute its XML here.
+        if no_match and listing.get("현행연혁구분") == "현행":
+            raise NoResultError(f"Different serial for listed admrule ID={serial_no}", {serial_no}, replacement=raw)
         return None
     logger.warning("Recovered listed admrule ID=%s via LID=%s", serial_no, listing["행정규칙ID"])
     return raw
@@ -306,7 +312,7 @@ def get_admrule_detail(serial_no: str | int, *, refresh: bool = False, listing: 
         except UpstreamXMLFailure as exc:
             raise SourceChanged(f"Inconsistent detail errors for ID={serial_no}") from exc
         except NoResultError:
-            raw = _listed_current_detail(serial_no, listing)
+            raw = _listed_current_detail(serial_no, listing, no_match=True)
             if raw is None:
                 raise
         else:

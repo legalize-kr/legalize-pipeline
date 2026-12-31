@@ -23,7 +23,7 @@ logger = logging.getLogger(__name__)
 
 def write_current_snapshot(entries: list[dict], history_entries: list[dict] | None = None, *,
                            repo: Path | None = None, workers: int = 1, verify_current: bool = False,
-                           unresolved_history: list[dict] | None = None,
+                           published_serials: Set[str] | None = None, unresolved_history: list[dict] | None = None,
                            read_full_history: Callable[[], list[dict]] | None = None) -> dict:
     """Publish a complete source selection only after all selected XML is available."""
     from .api_client import NoResultError, get_admrule_detail
@@ -33,7 +33,9 @@ def write_current_snapshot(entries: list[dict], history_entries: list[dict] | No
     previous = load_current_snapshot()
     rules = {}
     selected_dates = {}
-    changed_metadata = set()
+    # A serial correction can precede the inventory change on successive runs.
+    changed_metadata = {row["id"] for row in (previous or {}).get("conflicts", [])
+                        if row.get("reason") == "reissued_current_revision"}
     seen = set()
     excluded = []
     conflicts = []
@@ -238,8 +240,14 @@ def write_current_snapshot(entries: list[dict], history_entries: list[dict] | No
     refreshed = 0
     if repo is not None:
         checked = later.keys() | {entry["id"] for entry in supplemental}
-        refreshed = _refresh_changed_details(rules, repo, paths, required, workers, checked, changed_metadata,
-                                             verify_current, grouped)
+        refreshed, reissued = _refresh_changed_details(
+            rules, repo, paths, required, workers, checked, changed_metadata, verify_current, grouped,
+            published_serials or set(), observed_on,
+        )
+        for identity, serial in reissued.items():
+            conflicts.append({"id": identity, "listed_serial": rules[identity], "serial": serial,
+                              "reason": "reissued_current_revision"})
+            rules[identity] = serial
     for identity, serial in rules.items():
         raw, metadata = _selected_detail(identity, serial)
         if metadata.get("현행여부") == "N":
@@ -383,10 +391,39 @@ def _confirmed_successor(identity: str, listed: dict, observed_on: date, missing
     return serial
 
 
+def _confirmed_reissue(listing: dict, replacement: bytes, observed_on: date) -> str | None:
+    """A published serial disappeared but the same issuance is live under another serial."""
+    from .api_client import _live_detail
+    from .import_admrules import metadata_from_raw
+
+    identity, listed = listing["행정규칙ID"], listing["행정규칙일련번호"]
+    original, old = _selected_detail(identity, listed, body_required=True)
+    new = metadata_from_raw(replacement)
+    serial = new["행정규칙일련번호"]
+    if (b"\0" in original or b"\0" in replacement or int(serial) <= int(listed)
+            or old.get("현행여부") != "Y" or is_repeal_revision(new)
+            or old["행정규칙종류"] != new["행정규칙종류"]):
+        return None
+    for key in ("행정규칙ID", "행정규칙명", "소관부처명", "발령번호", "발령일자", "시행일자", "제개정구분코드"):
+        value = listing.get(key, "").strip()
+        if not value or value != old[key].strip() or value != new[key].strip():
+            return None
+    for key in ("발령일자", "시행일자"):
+        if not (day := _source_date(new, key)) or day > observed_on:
+            return None
+    cached = cache.get_detail(serial)
+    if (cached is not None and cached != replacement) or _live_detail(serial, expected_id=identity) != replacement:
+        return None
+    cache.put_detail(serial, replacement)
+    logger.warning("Verified reissued admrule %s/%s under serial %s. Keeping both originals.", identity, listed, serial)
+    return serial
+
+
 def _refresh_changed_details(rules: dict, repo: Path, paths: dict[str, str], required: set[str],
                              workers: int, checked: Set[str], changed_metadata: set[str],
-                             verify_current: bool, grouped: dict) -> int:
-    from .api_client import get_admrule_detail
+                             verify_current: bool, grouped: dict, published: Set[str],
+                             observed_on: date) -> tuple[int, dict[str, str]]:
+    from .api_client import NoResultError, get_admrule_detail
     from .validate import _frontmatter_and_body
 
     changed = []
@@ -404,18 +441,31 @@ def _refresh_changed_details(rules: dict, repo: Path, paths: dict[str, str], req
 
     def refresh(item):
         identity, serial = item
-        get_admrule_detail(serial, refresh=True, listing=grouped[identity][serial])
+        listing = grouped[identity][serial]
+        try:
+            get_admrule_detail(serial, refresh=True, listing=listing)
+        except NoResultError as exc:
+            if serial not in published or len(grouped[identity]) != 1 or exc.replacement is None:
+                raise
+            replacement = _confirmed_reissue(listing, exc.replacement, observed_on)
+            if not replacement:
+                raise
+            return identity, replacement
         raw, _ = _selected_detail(identity, serial)
         if identity in required and not has_current_content(raw):
             raise RuntimeError(f"Current admrule body regression: {identity}/{serial}")
 
     if changed:
         logger.info("Rechecking %s selected administrative rules against live details", len(changed))
+    reissued = {}
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        for index, _ in enumerate(pool.map(refresh, changed), 1):
+        for index, result in enumerate(pool.map(refresh, changed), 1):
+            if result:
+                identity, serial = result
+                reissued[identity] = serial
             if index % 1000 == 0:
                 logger.info("Verified %s/%s selected administrative rules", index, len(changed))
-    return len(changed)
+    return len(changed), reissued
 
 
 def load_current_snapshot() -> dict | None:

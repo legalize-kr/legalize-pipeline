@@ -115,6 +115,16 @@ Only repeated explicit no-matches for an unlisted candidate can add `live_detail
 Daily updates check the unfiltered history before accepting such exclusions outside the publication window.
 It preserves cached XML and publication history and retries the excluded detail on later runs.
 This exclusion does not establish legal repeal.
+A published current entry can disappear from the detail service before the inventories
+replace its serial. During a snapshot recheck, two explicit no-matches can identify
+a reissue of the same issuance. This requires a sole current listing, a published
+serial with cached current content, and a higher serial confirmed by identical
+`LID` and `ID` responses. The rule ID, name, agency, number, issue date, effective
+date and revision code must all be present and agree across the listing and both
+details. Both dates must have arrived. Conflicting cached bytes, NULs, and XML
+parse errors cannot establish a reissue. Each serial retains its own original XML.
+The snapshot records `reissued_current_revision` and rechecks the selection on
+subsequent runs while the inventories catch up.
 An unresolved no-match for a listed current rule still stops the update after retries.
 API errors or unexpected response roots stop this recheck without replacing the selection.
 `conflicts` records selected rows whose detail still says `N` without a confirmed repeal.

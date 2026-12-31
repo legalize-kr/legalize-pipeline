@@ -295,7 +295,8 @@ def refresh(*, published_repo: Path | None = None, workers: int = CONCURRENT_WOR
         if published is not None:
             recover_published_details(published - listed)
         selection = write_current_snapshot(current, history_entries=entries, repo=published_repo, workers=workers,
-                                           verify_current=verify_current, unresolved_history=unresolved)
+                                           verify_current=verify_current, unresolved_history=unresolved,
+                                           published_serials=published)
         if unresolved:
             checkpoint.mark_details_unresolved(set(source_errors))
         active = listed | set(selection["rules"].values())

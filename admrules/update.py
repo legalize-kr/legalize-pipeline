@@ -98,7 +98,7 @@ def run(
         raise RuntimeError(f"Incomplete administrative rule update: {fetch_errors} detail failures")
     if full_run:
         selection = write_current_snapshot(current, history_entries=entries, repo=repo, workers=workers,
-                                           read_full_history=fetch_all_current)
+                                           read_full_history=fetch_all_current, published_serials=committed_serials)
     if full_run and commit:
         # Live details can establish a current revision before either list includes it.
         import_serials.extend(sorted(set(selection["rules"].values()) - committed_serials - set(import_serials)))

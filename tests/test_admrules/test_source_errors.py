@@ -458,6 +458,94 @@ def test_rule_id_can_find_an_effective_revision_missing_from_both_lists(server, 
                                        "reason": "older_current_list_revision"}]
 
 
+def test_published_current_reissued_under_another_serial(server, tmp_path, monkeypatch):
+    replies, calls, history, current, published = server
+    history[:] = current
+    original = detail("2", live="Y")
+    cache.put_detail("2", original)
+    replacement = original.replace(b">2<", b">3<")
+    replies["2"] = [NO_RESULT]
+    replies["72"] = replies["3"] = [replacement]
+    repo = tmp_path / "published"
+    subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                    "commit", "--allow-empty", "-qm", "initial"], check=True)
+    assert update.import_from_cache(repo, commit=True, serials=["2"])["committed"] == 1
+
+    fetch_cache.refresh(published_repo=repo, workers=1, verify_current=True, skip_quota_check=True)
+    selection = snapshot.load_current_snapshot()
+    assert selection["rules"] == {"72": "3"}
+    assert selection["conflicts"] == [{"id": "72", "listed_serial": "2", "serial": "3",
+                                       "reason": "reissued_current_revision"}]
+    assert calls["2"] == 2 and calls["72"] == calls["3"] == 1
+    assert cache.get_detail("2") == original and cache.get_detail("3") == replacement
+
+    monkeypatch.setattr(update, "fetch_all_current", fetch_cache.fetch_all_current)
+    assert update.run(repo=repo, workers=1, commit=True)["committed"] == 1
+    assert update.run(repo=repo, workers=1, commit=True)["committed"] == 0
+    assert update._committed_serials(repo) == {"2", "3"}
+    snapshot.require_current_snapshot(repo, snapshot.load_current_snapshot())
+    assert cache.get_detail("2") == original and cache.get_detail("3") == replacement
+
+    # Once both inventories catch up, the old XML moves to the history archive.
+    published.add("3")
+    current[0]["행정규칙일련번호"] = "3"
+    checks = calls["2"]
+    fetch_cache.refresh(published_repo=repo, workers=1, skip_quota_check=True)
+    assert snapshot.load_current_snapshot()["conflicts"] == []
+    assert calls["2"] == checks
+    assert (cache.CACHE_DIR / "retired" / "2.xml").read_bytes() == original
+    assert cache.get_detail("3") == replacement
+
+
+@pytest.mark.parametrize("fault", [
+    "unpublished", "not-current", "issuance", "agency", "missing-number", "different-bytes",
+    "wrong-id", "other-cache", "future", "malformed", "missing-alternate", "nul", "earlier", "prior-number",
+])
+def test_unconfirmed_reissue_preserves_previous_snapshot(server, tmp_path, fault):
+    replies, _, history, current, published = server
+    history[:] = current
+    original = detail("2", live="Y")
+    if fault == "future":
+        original = original.replace(b"19950501", b"20990101")
+        current[0].update({"발령일자": "20990101", "시행일자": "20990101"})
+    if fault == "missing-number":
+        current[0]["발령번호"] = ""
+    if fault == "prior-number":
+        original = original.replace(b">31<", b">30<")
+    cache.put_detail("2", original)
+    before = snapshot.write_current_snapshot(current, history_entries=history)
+    replacement = original.replace(b">2<", b">3<")
+    if fault == "unpublished":
+        published.clear()
+    elif fault == "issuance":
+        replacement = replacement.replace(b">31<", b">33<")
+    elif fault == "prior-number":
+        replacement = replacement.replace(b">30<", b">31<")
+    elif fault == "earlier":
+        replacement = replacement.replace(b">3<", b">1<")
+    elif fault == "agency":
+        replacement = replacement.replace("국무총리".encode(), "교육부".encode())
+    elif fault == "not-current":
+        replacement = replacement.replace(b">Y<", b">N<")
+    elif fault == "wrong-id":
+        replacement = replacement.replace(b">72<", b">73<")
+    elif fault == "other-cache":
+        cache.put_detail("3", detail("3"))
+    elif fault == "nul":
+        replacement = replacement.replace("CDATA[서식".encode(), b"CDATA[\0")
+    replies["2"] = [b"<AdmRulService>" if fault == "malformed" else NO_RESULT]
+    replies["72"] = [replacement]
+    replies["3"] = [NO_RESULT if fault == "missing-alternate" else
+                    replacement + (b" " if fault == "different-bytes" else b"")]
+
+    with pytest.raises(ElementTree.ParseError if fault == "malformed" else api_client.SourceChanged):
+        fetch_cache.refresh(published_repo=tmp_path, workers=1, verify_current=True, skip_quota_check=True)
+    assert snapshot.load_current_snapshot() == before
+    assert cache.get_detail("2") == original
+    assert cache.get_detail("3") == (detail("3") if fault == "other-cache" else None)
+
+
 @pytest.mark.parametrize("fault", ["unlisted", "mismatch", "another-date", "listed-date", "repeal", "two-current", "future"])
 def test_earlier_issue_cannot_displace_a_listing_without_confirmed_activation(server, tmp_path, fault):
     replies, _, history, current, published = server
