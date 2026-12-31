@@ -83,6 +83,14 @@ def _guard_against_shared_cache_pollution():
         )
 
 
+@pytest.fixture(autouse=True)
+def _isolate_api_budget(monkeypatch, tmp_path):
+    """Mock requests must neither consume nor depend on the shared daily budget."""
+    from core import quota_budget
+
+    monkeypatch.setattr(quota_budget, "STATE_FILE", tmp_path / "law_api_quota_budget.json")
+
+
 @pytest.fixture
 def fixtures_dir() -> Path:
     return FIXTURES_DIR

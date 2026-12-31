@@ -258,6 +258,7 @@ def test_daily_rechecks_older_snapshot_selection(tmp_path, monkeypatch, scenario
     from admrules import api_client
 
     monkeypatch.setattr(cache, "CACHE_DIR", tmp_path / "cache")
+    monkeypatch.setattr(fetch_cache.checkpoint, "CHECKPOINT_FILE", tmp_path / "checkpoint.json")
     monkeypatch.setattr(fetch_cache, "record_requests", lambda *args, **kwargs: None)
     older = detail("1")
     newer = detail("2", issue="20240201", effective="20240201")
