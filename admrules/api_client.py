@@ -182,6 +182,19 @@ def _search_response(params: dict) -> ElementTree.Element:
             sleep(BACKOFF_BASE_SECONDS)
 
 
+def _search_field(item: ElementTree.Element, name: str, page: int) -> str:
+    node = item.find(name)
+    if node is None:
+        return ""
+    if not len(node):
+        return node.text or ""
+    # A search hit can split even a zero-padded issue number into several text nodes.
+    if any(child.tag != "strong" or child.attrib != {"class": "tbl_tx_type"} or len(child) or not child.text
+           for child in node):
+        raise RuntimeError(f"Unexpected markup in admrule search page {page} field {name}")
+    return "".join(node.itertext())
+
+
 def search_admrules(
     query: str = "",
     page: int = 1,
@@ -220,23 +233,11 @@ def search_admrules(
     if int(root.findtext("page", "0")) != page:
         raise RuntimeError(f"Unexpected admrule search page: requested={page}")
 
-    admrules = []
-    for item in root.findall(".//admrul"):
-        admrules.append({
-            "행정규칙일련번호": item.findtext("행정규칙일련번호", ""),
-            "행정규칙명": item.findtext("행정규칙명", ""),
-            "행정규칙종류": item.findtext("행정규칙종류", ""),
-            "발령일자": item.findtext("발령일자", ""),
-            "발령번호": item.findtext("발령번호", ""),
-            "소관부처명": item.findtext("소관부처명", ""),
-            "현행연혁구분": item.findtext("현행연혁구분", ""),
-            "제개정구분코드": item.findtext("제개정구분코드", ""),
-            "제개정구분명": item.findtext("제개정구분명", ""),
-            "행정규칙ID": item.findtext("행정규칙ID", ""),
-            "행정규칙상세링크": item.findtext("행정규칙상세링크", ""),
-            "시행일자": item.findtext("시행일자", ""),
-            "생성일자": item.findtext("생성일자", ""),
-        })
+    fields = (
+        "행정규칙일련번호", "행정규칙명", "행정규칙종류", "발령일자", "발령번호", "소관부처명",
+        "현행연혁구분", "제개정구분코드", "제개정구분명", "행정규칙ID", "행정규칙상세링크", "시행일자", "생성일자",
+    )
+    admrules = [{name: _search_field(item, name, page) for name in fields} for item in root.findall(".//admrul")]
 
     return {
         "totalCnt": int(root.findtext("totalCnt", "0")),

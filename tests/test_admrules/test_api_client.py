@@ -91,6 +91,32 @@ def test_html_quotes_are_only_accepted_in_the_matching_keyword_echo(monkeypatch)
         api_client.search_admrules(query=query)
 
 
+@pytest.mark.parametrize("history", [False, True])
+def test_search_preserves_text_around_issuance_number_highlights(monkeypatch, history):
+    mark = '<strong class="tbl_tx_type">6</strong>'
+    xml = (f"<AdmRulSearch><totalCnt>1</totalCnt><page>1</page><admrul>"
+           f"<행정규칙일련번호>2200000109523</행정규칙일련번호><발령번호>009{mark}2</발령번호>"
+           f"<행정규칙명>{mark}개 &amp; {mark}건</행정규칙명>"
+           f"<행정규칙종류><![CDATA[{mark}]]></행정규칙종류></admrul></AdmRulSearch>").encode()
+    monkeypatch.setattr(api_client, "_request", lambda *args: Response(xml))
+    row, = api_client.search_admrules(query="6개", history=history)["admrules"]
+    assert row["발령번호"] == "00962"
+    assert row["행정규칙명"] == "6개 & 6건"
+    assert row["행정규칙종류"] == mark and row["행정규칙ID"] == ""
+
+
+@pytest.mark.parametrize("markup", [
+    "<strong>6</strong>", '<strong class="other">6</strong>', "<unknown>6</unknown>",
+    '<strong class="tbl_tx_type"><b>6</b></strong>', '<strong class="tbl_tx_type"/>',
+])
+def test_search_rejects_unrecognized_markup_in_result_fields(monkeypatch, markup):
+    xml = (f"<AdmRulSearch><totalCnt>1</totalCnt><page>2</page><admrul>"
+           f"<발령번호>009{markup}2</발령번호></admrul></AdmRulSearch>").encode()
+    monkeypatch.setattr(api_client, "_request", lambda *args: Response(xml))
+    with pytest.raises(RuntimeError, match="page 2.*발령번호"):
+        api_client.search_admrules(query="6개", page=2)
+
+
 def test_get_admrule_detail_uses_cache(monkeypatch):
     cached = b"<AdmRulService><ID>123</ID></AdmRulService>"
     monkeypatch.setattr(api_client.cache, "get_detail", lambda serial: cached)

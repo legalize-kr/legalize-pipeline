@@ -20,7 +20,11 @@ The collector rejects incomplete pages, duplicate serials within a query, and ch
 If a search page contains malformed XML, the collector requests that page once more.
 The service sometimes echoes single quotation marks as `&lsquo;` and `&rsquo;`.
 Only the exact `키워드` echo of the supplied query can use this spelling.
-The collector leaves every result field untouched and parses the entire response strictly.
+Result fields are parsed strictly. Search highlights such as
+`009<strong class="tbl_tx_type">6</strong>2` yield the complete issue number
+`00962`. The collector joins the surrounding text and the highlighted text
+without interpreting markup inside CDATA. Other nested elements stop collection
+with the page and field name. Detail XML is unchanged.
 A full successful fetch moves XML absent from both lists and the verified current selection into `admrule/retired/` after saving the selection.
 Python and Rust retain this XML in publication history. Active XML takes precedence for duplicate serials.
 The cache analyzer includes archived XML with the same precedence.
