@@ -8,8 +8,10 @@ as an authoritative upstream quota.
 import json
 import math
 import os
-from datetime import datetime
+from collections.abc import Callable
+from datetime import datetime, timedelta
 from pathlib import Path
+from time import time
 
 from .atomic_io import atomic_write_text
 from .config import CACHE_ROOT
@@ -25,6 +27,26 @@ def _parse_budget(value: str | None) -> float:
 
 DEFAULT_DAILY_BUDGET = _parse_budget(os.environ.get("LAW_API_DAILY_BUDGET"))
 STATE_FILE = CACHE_ROOT / "law_api_quota_budget.json"
+
+
+class DailyQuotaExhausted(RuntimeError):
+    """The batch fits a fresh day's budget but exceeds today's remaining allowance."""
+
+    def __init__(self, message: str, day: str):
+        super().__init__(message)
+        self.reset = int((datetime.fromisoformat(day) + timedelta(days=1)).timestamp())
+
+
+def run_cache_step(fetch: Callable[[], None]) -> None:
+    """Tell the refresh workflow when it can restart this command from page one."""
+    try:
+        fetch()
+    except DailyQuotaExhausted as exc:
+        output = os.environ.get("GITHUB_OUTPUT")
+        if output and exc.reset - time() <= 8 * 3600:
+            with Path(output).open("a", encoding="utf-8") as stream:
+                print(f"quota_reset={exc.reset}", file=stream)
+        raise
 
 
 def today_key() -> str:
@@ -53,8 +75,12 @@ def record_requests(count: int, *, corpus: str, path: Path | None = None) -> Non
     atomic_write_text(path, json.dumps(data, ensure_ascii=False, indent=2))
 
 
+def _used_on(day: str, path: Path | None) -> int:
+    return sum(int(value) for value in load(path).get(day, {}).values())
+
+
 def used_today(path: Path | None = None) -> int:
-    return sum(int(value) for value in load(path).get(today_key(), {}).values())
+    return _used_on(today_key(), path)
 
 
 def ensure_headroom(
@@ -67,11 +93,15 @@ def ensure_headroom(
 ) -> None:
     if math.isinf(daily_budget):
         return
-    used = used_today(path)
+    day = today_key()
+    used = _used_on(day, path)
     projected = used + int(expected_requests)
     limit = int(daily_budget * (1 - min_headroom_ratio))
     if projected > limit:
-        raise RuntimeError(
+        message = (
             f"{corpus} fetch would exceed quota guardrail: "
             f"used={used} expected={expected_requests} budget={daily_budget}"
         )
+        if int(expected_requests) <= limit:
+            raise DailyQuotaExhausted(message, day)
+        raise RuntimeError(message)

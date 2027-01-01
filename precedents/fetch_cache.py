@@ -21,7 +21,7 @@ from datetime import datetime, timedelta, timezone
 
 from core.atomic_io import atomic_write_text
 from core.counter import Counter
-from core.quota_budget import ensure_headroom, record_requests
+from core.quota_budget import ensure_headroom, record_requests, run_cache_step
 
 from . import cache
 from .api_client import NoResultError, get_precedent_detail, search_precedents
@@ -253,4 +253,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    run_cache_step(main)

@@ -225,7 +225,7 @@ def test_parallel_retries_obey_refresh_budget_and_explicit_skip(tmp_path, monkey
     get = Mock(return_value=SimpleNamespace(content=b"<Broken>", status_code=200, raise_for_status=lambda: None))
     monkeypatch.setattr(api_client.requests, "get", get)
     quota_budget.record_requests(66, corpus="earlier")
-    with pytest.raises(SystemExit, match="errors=4"):
+    with pytest.raises(quota_budget.DailyQuotaExhausted, match="used=70 expected=1"):
         fetch_cache.refresh(workers=4)
     assert get.call_count == 4 and quota_budget.used_today() == 70
     assert api_client.request_guard.get() is None

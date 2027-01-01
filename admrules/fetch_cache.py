@@ -10,7 +10,7 @@ from urllib.parse import quote
 
 from core.counter import Counter
 from core.github_actions import report_unresolved_history
-from core.quota_budget import ensure_headroom
+from core.quota_budget import DailyQuotaExhausted, ensure_headroom, run_cache_step
 
 from . import cache, checkpoint
 from .api_client import (
@@ -159,6 +159,8 @@ def _fetch_detail_task(serial_no: str, counter: Counter, refresh_current: bool =
         counter.inc("fetched")
         if b"\0" in raw:
             counter.inc("recovered")
+    except DailyQuotaExhausted:
+        raise
     except NoResultError:
         counter.inc("errors")
         return serial_no
@@ -329,4 +331,4 @@ def refresh(*, published_repo: Path | None = None, workers: int = CONCURRENT_WOR
 
 
 if __name__ == "__main__":
-    main()
+    run_cache_step(main)

@@ -12,7 +12,7 @@ import requests
 from core.counter import Counter
 from core.github_actions import report_revision_coverage, report_unresolved_history
 from core.inventory import scheduled_rechecks
-from core.quota_budget import ensure_headroom, record_requests
+from core.quota_budget import ensure_headroom, record_requests, run_cache_step
 
 from . import (
     cache,
@@ -531,4 +531,4 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    run_cache_step(main)

@@ -45,7 +45,8 @@ env:
 jobs:
   refresh:
     runs-on: self-hosted
-    timeout-minutes: 600
+    # Keep the 10-hour fetch budget plus at most 8 hours for one quota reset.
+    timeout-minutes: 1080
 
     steps:
       - name: Checkout law repo
@@ -134,11 +135,11 @@ jobs:
         id: fetch_precedents
         continue-on-error: true
         working-directory: ${{ env.PIPELINE_REPO }}
-        env:
+        env: &precedent_env
           LAW_OC: ${{ secrets.LAW_OC }}
           REFRESH_PRECEDENTS: ${{ inputs.refresh_precedents }}
           RECHECK_PRECEDENT_NO_RESULT: ${{ inputs.recheck_precedent_no_result }}
-        run: |
+        run: &fetch_precedents |
           . "$WORKSPACE_ROOT/.venv/bin/activate"
           extra_args=()
           if [ "$REFRESH_PRECEDENTS" = "true" ]; then
@@ -154,10 +155,10 @@ jobs:
         continue-on-error: true
         if: ${{ inputs.precedents_only != true }}
         working-directory: ${{ env.PIPELINE_REPO }}
-        env:
+        env: &admrule_env
           LAW_OC: ${{ secrets.LAW_OC }}
           LAW_API_REQUEST_DELAY_SECONDS: '0.2'
-        run: |
+        run: &fetch_admrules |
           . "$WORKSPACE_ROOT/.venv/bin/activate"
           python -m admrules.fetch_cache --published-repo "$GITHUB_WORKSPACE/LEGALIZE-KR-WORKSPACE-ROOT/admrule-kr"
 
@@ -166,14 +167,56 @@ jobs:
         continue-on-error: true
         if: ${{ inputs.precedents_only != true }}
         working-directory: ${{ env.PIPELINE_REPO }}
-        env:
+        env: &ordinance_env
           LAW_OC: ${{ secrets.LAW_OC }}
-        run: |
+        run: &fetch_ordinances |
           . "$WORKSPACE_ROOT/.venv/bin/activate"
           # Preserve legacy ID-key files, seed current serials under history/,
           # and resume at most 20k missing historical details per scheduled run.
           python -m ordinances.fetch_cache --history --display 500 --max-new-details "$ORDINANCE_MAX_NEW_DETAILS" \
             --published-repo "$GITHUB_WORKSPACE/LEGALIZE-KR-WORKSPACE-ROOT/ordinance-kr"
+
+      # Finish independent fetches first. Each wait stays below the six-hour step limit.
+      - name: Wait for the shared API budget to reset
+        if: &quota_reset ${{ steps.fetch_precedents.outputs.quota_reset || steps.fetch_admrules.outputs.quota_reset || steps.fetch_ordinances.outputs.quota_reset }}
+        env: &wait_env
+          RESET_AT: *quota_reset
+        run: &wait_for_quota |
+          [[ "$RESET_AT" =~ ^[0-9]+$ ]] || exit 1
+          remaining=$((RESET_AT - $(date +%s)))
+          if (( remaining > 0 )); then
+            echo "Waiting for the daily API budget to reset at epoch $RESET_AT"
+            sleep "$((remaining > 14400 ? 14400 : remaining))"
+          fi
+
+      - name: Finish waiting for the shared API budget
+        if: *quota_reset
+        env: *wait_env
+        run: *wait_for_quota
+
+      - name: Retry precedents cache after quota reset
+        id: retry_precedents
+        if: ${{ steps.fetch_precedents.outputs.quota_reset }}
+        continue-on-error: true
+        working-directory: ${{ env.PIPELINE_REPO }}
+        env: *precedent_env
+        run: *fetch_precedents
+
+      - name: Retry administrative rules history cache after quota reset
+        id: retry_admrules
+        if: ${{ steps.fetch_admrules.outputs.quota_reset }}
+        continue-on-error: true
+        working-directory: ${{ env.PIPELINE_REPO }}
+        env: *admrule_env
+        run: *fetch_admrules
+
+      - name: Retry ordinances cache after quota reset
+        id: retry_ordinances
+        if: ${{ steps.fetch_ordinances.outputs.quota_reset }}
+        continue-on-error: true
+        working-directory: ${{ env.PIPELINE_REPO }}
+        env: *ordinance_env
+        run: *fetch_ordinances
 
       - name: Cache size summary
         working-directory: ${{ env.PIPELINE_REPO }}
@@ -194,6 +237,10 @@ jobs:
 
       - name: Report cache fetch failures
         if: always()
+        env:
+          RETRY_PRECEDENTS: ${{ steps.retry_precedents.outcome }}
+          RETRY_ADMRULES: ${{ steps.retry_admrules.outcome }}
+          RETRY_ORDINANCES: ${{ steps.retry_ordinances.outcome }}
         run: |
           {
             echo "### Cache fetch results"
@@ -204,21 +251,26 @@ jobs:
             echo "- precedents: ${{ steps.fetch_precedents.outcome }}"
             echo "- admrules: ${{ steps.fetch_admrules.outcome }}"
             echo "- ordinances: ${{ steps.fetch_ordinances.outcome }}"
+            echo
+            echo "Fetch outcomes after quota reset:"
+            echo "- precedents: $RETRY_PRECEDENTS"
+            echo "- admrules: $RETRY_ADMRULES"
+            echo "- ordinances: $RETRY_ORDINANCES"
           } >> "$GITHUB_STEP_SUMMARY"
           failed=0
           if [ "${{ steps.fetch_laws.outcome }}" = "failure" ]; then
             echo "::error::Laws cache fetch failed"
             failed=1
           fi
-          if [ "${{ steps.fetch_precedents.outcome }}" = "failure" ]; then
+          if [ "${{ steps.fetch_precedents.outcome }}" = "failure" ] && [ "$RETRY_PRECEDENTS" != "success" ]; then
             echo "::error::Precedents cache fetch failed"
             failed=1
           fi
-          if [ "${{ steps.fetch_admrules.outcome }}" = "failure" ]; then
+          if [ "${{ steps.fetch_admrules.outcome }}" = "failure" ] && [ "$RETRY_ADMRULES" != "success" ]; then
             echo "::error::Administrative rules cache fetch failed"
             failed=1
           fi
-          if [ "${{ steps.fetch_ordinances.outcome }}" = "failure" ]; then
+          if [ "${{ steps.fetch_ordinances.outcome }}" = "failure" ] && [ "$RETRY_ORDINANCES" != "success" ]; then
             echo "::error::Ordinances cache fetch failed"
             failed=1
           fi
