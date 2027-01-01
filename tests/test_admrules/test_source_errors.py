@@ -546,6 +546,81 @@ def test_unconfirmed_reissue_preserves_previous_snapshot(server, tmp_path, fault
     assert cache.get_detail("3") == (detail("3") if fault == "other-cache" else None)
 
 
+@pytest.mark.parametrize("fault", [
+    None, "unpublished", "no-file", "body", "history", "truncated", "current", "number", "agency", "different-id",
+    "revised", "future", "generation", "title-result", "lid-mismatch", "malformed", "mixed", "other-history",
+])
+def test_keep_only_an_unchanged_published_enactment_while_detail_is_unavailable(server, tmp_path, monkeypatch, fault):
+    replies, calls, history, current, published = server
+    entry = current[0]
+    entry.update({"행정규칙종류": "국무총리훈령", "생성일자": "19950502", "제개정구분명": "제정"})
+    raw = detail("2", live="Y").replace("<현행여부>".encode(), "<생성일자>19950502</생성일자><현행여부>".encode())
+    if fault == "unpublished":
+        published.clear()
+    if fault == "revised":
+        entry["제개정구분코드"] = "200402"
+        raw = raw.replace(b"200401", b"200402")
+    if fault == "future":
+        entry["시행일자"] = "20990101"
+        raw = raw.replace("<시행일자>19950501".encode(), "<시행일자>20990101".encode())
+    if fault == "generation":
+        entry["생성일자"] = "19950503"
+    history[:] = [entry.copy()]
+    if fault == "other-history":
+        history.append({**entry, "행정규칙일련번호": "1", "현행연혁구분": "연혁", "발령일자": "19920101"})
+    cache.put_detail("2", raw)
+    repo = tmp_path / "published"
+    path = repo / "rule" / "본문.md"
+    path.parent.mkdir(parents=True)
+    if fault != "no-file":
+        path.write_bytes(xml_to_markdown(raw).encode() + (b" " if fault == "body" else b""))
+    replies["2"] = replies["72"] = replies["규칙 2"] = [NO_RESULT]
+    if fault == "title-result":
+        replies["규칙 2"] = [raw]
+    if fault == "lid-mismatch":
+        replies["72"] = [raw.replace(b">31<", b">32<")]
+    if fault == "malformed":
+        replies["규칙 2"] = [b"<broken>"]
+    if fault == "mixed":
+        replies["2"] = [b"<broken>", NO_RESULT]
+    queries = []
+
+    def search(*, query, history):
+        assert query == entry["행정규칙명"]
+        queries.append(history)
+        rows = [entry.copy()]
+        if fault == "history" and history:
+            rows.append(row("1"))
+        if fault == "current" and not history:
+            rows.clear()
+        if fault in {"number", "agency", "different-id"} and history:
+            rows[0][{"number": "발령번호", "agency": "소관부처명", "different-id": "행정규칙ID"}[fault]] = "99"
+        return {"totalCnt": len(rows) + (fault == "truncated"), "admrules": rows}
+
+    monkeypatch.setattr(api_client, "search_admrules", search)
+    before = snapshot.write_current_snapshot(current, history_entries=history)
+    if fault:
+        with pytest.raises(ElementTree.ParseError if fault == "malformed" else api_client.SourceChanged):
+            snapshot.write_current_snapshot(current, history_entries=history, repo=repo, workers=1,
+                                            published_serials=published, verify_current=True)
+        assert snapshot.load_current_snapshot() == before and cache.get_detail("2") == raw
+        return
+    summary = tmp_path / "summary"
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
+    for full in (True, False):
+        fetch_cache.refresh(published_repo=repo, workers=1, verify_current=full, skip_quota_check=True)
+        selected = snapshot.load_current_snapshot()
+        assert selected["rules"] == {"72": "2"} and not selected["excluded"]
+        assert selected["conflicts"] == [{"id": "72", "serial": "2", "reason": "listed_detail_unavailable"}]
+        assert cache.get_detail("2") == raw and path.read_bytes() == xml_to_markdown(raw).encode()
+    assert summary.read_text().count("72/2") == 2
+    assert queries == [False, True] * 2
+    assert calls == {"2": 4, "72": 2, "규칙 2": 2}
+    replies["2"] = [raw]
+    fetch_cache.refresh(published_repo=repo, workers=1, skip_quota_check=True)
+    assert calls["2"] == 5 and not snapshot.load_current_snapshot()["conflicts"]
+
+
 def _restored_rule(server):
     replies, _, history, current, published = server
     listed = detail("2", live="Y").replace("<현행여부>".encode(), "<생성일자>20230605</생성일자><현행여부>".encode())

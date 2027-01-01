@@ -60,6 +60,10 @@ class NoResultError(SourceChanged):
         self.replacement = replacement
 
 
+class ListedDetailUnavailable(NoResultError):
+    """Both serial attempts and the current rule ID explicitly returned no match."""
+
+
 class UpstreamXMLFailure(RuntimeError):
     """The detail service returned the same XML parsing error page twice."""
 
@@ -264,6 +268,8 @@ def _listed_current_detail(serial_no: str, listing: dict | None, *, no_match: bo
         return None
     raw = current_detail_by_id(listing["행정규칙ID"])
     if raw is None:
+        if no_match and listing.get("현행연혁구분") == "현행":
+            raise ListedDetailUnavailable(f"no admrule detail for ID={serial_no}", {serial_no})
         return None
     root = parse_detail(raw)
     if root.findtext(".//행정규칙일련번호") != serial_no:

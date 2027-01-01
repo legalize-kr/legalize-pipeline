@@ -44,7 +44,8 @@ def write_current_snapshot(entries: list[dict], history_entries: list[dict] | No
     selected_dates = {}
     # The detail service can lead the inventory on successive runs.
     changed_metadata = {row["id"] for row in (previous or {}).get("conflicts", [])
-                        if row.get("reason") in {"reissued_current_revision", "restored_current_revision"}}
+                        if row.get("reason") in {"reissued_current_revision", "restored_current_revision",
+                                                 "listed_detail_unavailable"}}
     seen = set()
     excluded = []
     conflicts = []
@@ -268,9 +269,12 @@ def write_current_snapshot(entries: list[dict], history_entries: list[dict] | No
         checked = later.keys() | {entry["id"] for entry in supplemental}
         refreshed, replacements = _refresh_changed_details(
             rules, repo, paths, required, workers, checked, changed_metadata, verify_current, grouped,
-            published_serials or set(), observed_on,
+            published_serials or set(), observed_on, history_entries,
         )
         for identity, (serial, reason) in replacements.items():
+            if reason == "listed_detail_unavailable":
+                conflicts.append({"id": identity, "serial": serial, "reason": reason})
+                continue
             conflicts.append({"id": identity, "listed_serial": rules[identity], "serial": serial,
                               "reason": reason})
             rules[identity] = serial
@@ -301,6 +305,13 @@ def write_current_snapshot(entries: list[dict], history_entries: list[dict] | No
         snapshot["unresolved_history"] = unresolved_history
     cache.CACHE_DIR.mkdir(parents=True, exist_ok=True)
     atomic_write_text(cache.CACHE_DIR / SNAPSHOT_NAME, json.dumps(snapshot, ensure_ascii=False, indent=2) + "\n")
+    pending = [f"{item['id']}/{item['serial']}" for item in conflicts if item["reason"] == "listed_detail_unavailable"]
+    if pending:
+        message = "Published admrules retained pending detail retry: " + ", ".join(pending)
+        logger.warning(message)
+        if summary := os.getenv("GITHUB_STEP_SUMMARY"):
+            with Path(summary).open("a", encoding="utf-8") as stream:
+                stream.write(message + "\n\n")
     return snapshot
 
 
@@ -613,11 +624,45 @@ def _confirmed_replacement(listing: dict, replacement: bytes, observed_on: date,
     return serial, "reissued_current_revision"
 
 
+def _unchanged_enactment(listing: dict, path: Path, observed_on: date, history_entries: list[dict] | None) -> bool:
+    """Retain only a published, single-issue rule while all detail keys return no match."""
+    from .api_client import NoResultError, _detail_response, search_admrules
+    from .detail_xml import parse_detail
+
+    raw, meta = _selected_detail(listing["행정규칙ID"], listing["행정규칙일련번호"], body_required=True)
+    issued, effective = _source_date(listing, "발령일자"), _source_date(listing, "시행일자")
+    generated = _source_date(listing, "생성일자")
+    fields = ("행정규칙명", "소관부처명", "발령번호", "발령일자", "시행일자", "제개정구분코드")
+    if (meta["현행여부"] != "Y" or meta["제개정구분코드"] != "200401" or listing.get("제개정구분명") != "제정"
+            or not meta["행정규칙ID"].isdecimal() or b"\0" in raw
+            or not issued or not generated or not issued <= generated <= observed_on
+            or not effective or effective > observed_on
+            or any(not meta[k] or listing.get(k) != meta[k] for k in fields)
+            or not meta["행정규칙종류"] or listing.get("행정규칙종류") != meta["소관부처명"] + meta["행정규칙종류"]
+            or parse_detail(raw).findtext("행정규칙기본정보/생성일자") != listing["생성일자"]
+            or path.read_bytes() != xml_to_markdown(raw).encode()):
+        return False
+    keys = (*fields, "행정규칙ID", "행정규칙일련번호", "현행연혁구분", "행정규칙종류", "제개정구분명", "생성일자")
+    for row in history_entries or ():
+        if row.get("행정규칙ID") == meta["행정규칙ID"] and any(row.get(k) != listing[k] for k in keys):
+            return False
+    for history in (False, True):
+        result = search_admrules(query=meta["행정규칙명"], history=history)
+        rows = result["admrules"]
+        if result["totalCnt"] != 1 or len(rows) != 1 or any(rows[0].get(k) != listing[k] for k in keys):
+            return False
+    try:
+        _detail_response("LM", meta["행정규칙명"])
+    except NoResultError:
+        return True
+    return False
+
+
 def _refresh_changed_details(rules: dict, repo: Path, paths: dict[str, str], required: set[str],
                              workers: int, checked: Set[str], changed_metadata: set[str],
                              verify_current: bool, grouped: dict, published: Set[str],
-                             observed_on: date) -> tuple[int, dict[str, tuple[str, str]]]:
-    from .api_client import NoResultError, get_admrule_detail
+                             observed_on: date, history_entries: list[dict] | None) -> tuple[int, dict[str, tuple[str, str]]]:
+    from .api_client import ListedDetailUnavailable, NoResultError, get_admrule_detail
     from .validate import _frontmatter_and_body
 
     changed = []
@@ -639,7 +684,12 @@ def _refresh_changed_details(rules: dict, repo: Path, paths: dict[str, str], req
         try:
             get_admrule_detail(serial, refresh=True, listing=listing)
         except NoResultError as exc:
-            if serial not in published or len(grouped[identity]) != 1 or exc.replacement is None:
+            if serial not in published or len(grouped[identity]) != 1:
+                raise
+            if (isinstance(exc, ListedDetailUnavailable) and identity in paths
+                    and _unchanged_enactment(listing, repo / paths[identity], observed_on, history_entries)):
+                return identity, (serial, "listed_detail_unavailable")
+            if exc.replacement is None:
                 raise
             replacement = _confirmed_replacement(listing, exc.replacement, observed_on, published)
             if not replacement:

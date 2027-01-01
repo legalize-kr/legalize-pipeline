@@ -83,7 +83,8 @@ The agency and issue number in the detail must match the first pair in the listi
 A different revision cannot populate the requested serial's cache or checkpoint.
 If either inventory still lists an unresolved revision, the collector reads both lists again and forces a live check of each disputed serial still present.
 It waits 30 seconds before restarting and allows one further restart after 30 minutes for a repeated missing serial or 90 seconds for a different one.
-Persistent disagreement stops collection before replacing the snapshot or archiving XML.
+Persistent disagreement without the evidence described below stops collection
+before replacing the snapshot or archiving XML.
 Transport errors, malformed responses, and unexpected serials cannot confirm withdrawal.
 
 `import_admrules.py` writes revisions in `발령일자`, `행정규칙일련번호`, path order.
@@ -163,7 +164,18 @@ current tree still requires a separate rebuild. Both issue events remain intact.
 On a list restart the snapshot step retries published current rows so it can
 verify an alternate serial. Unpublished or historical rows still require a
 successful fetch of their own serial.
-An unresolved no-match for a listed current rule still stops the update after retries.
+
+When a published enactment has no matching detail by serial (twice), rule ID
+or title, the collector may keep the already published text. Both current and
+history searches by title must each return only the same current enactment,
+with no conflicting issuance in the collected history. The cached current XML
+must match the listing, including the generation date, and reproduce the
+published file byte for byte. The snapshot records `listed_detail_unavailable`
+and the job summary lists the affected IDs. This does not confirm a live
+detail. Subsequent daily and cache runs retry it even outside the date window.
+The conflict clears after a successful fetch. A missing or different file,
+an unpublished issue or an ambiguous response cannot pass this check.
+Other unresolved no-matches for listed current rules still stop the update.
 API errors or unexpected response roots stop this recheck without replacing the selection.
 `conflicts` records selected rows whose detail still says `N` without a confirmed repeal.
 The selection follows the API classification. It does not infer legal validity from an effective date alone.
