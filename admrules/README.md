@@ -135,9 +135,18 @@ and effective dates. Its previous XML must match byte for byte except for
 `현행여부` changing from `N` to `Y` and a generation date newer than both
 originals and no later than the observation date. A cached `Y` from before the
 listed revision's generation date can miss that entire transition. In that
-case only the generation date may differ, and a complete title search of the
-history must pair the two issuances on the listing's generation date, with
-the earlier one marked historical and the later one current.
+case only the generation date may differ. For an adjacent issue with the
+same title, a complete history search must pair the two issuances on the
+listing's generation date, with the earlier one historical and the later one current.
+
+If several later issues of the same title disappeared, each intermediate
+issue must also be published and have a cached current XML matching the
+history. Its original generation date must match the date on which its
+predecessor became historical. Serials, issue dates and effective dates must
+increase together. Each transition must fall between the next issue date and
+that issue's inventory generation date. Two direct lookups of every intermediate
+serial must explicitly report no result. A returned detail or an inconclusive
+response blocks restoration. The collector keeps every intervening issuance.
 
 When only the parenthesized ministry prefix changed, both title searches must
 return the same complete history for the ID. The ministry prefixes must match

@@ -6,7 +6,7 @@ import os
 import subprocess
 from collections.abc import Callable, Set
 from datetime import date, datetime
-from itertools import chain
+from itertools import chain, pairwise
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -433,9 +433,9 @@ def _confirmed_successor(identity: str, listed: dict, observed_on: date, missing
     return serial
 
 
-def _restored_bytes_match(prior: bytes, current: bytes, listed_date: date, observed_on: date,
-                          *, current_before: date | None = None) -> bool:
-    """Compare exact source bytes except the status and its generation date."""
+def _matched_generation(prior: bytes, current: bytes, listed_date: date, observed_on: date,
+                        *, was_current: bool = False) -> date | None:
+    """Date of the prior XML if only the status and its generation date changed."""
     from xml.etree import ElementTree
 
     from .detail_xml import parse_detail
@@ -453,23 +453,40 @@ def _restored_bytes_match(prior: bytes, current: bytes, listed_date: date, obser
         except ValueError:
             return None
 
-    before, after = generated(prior, "Y" if current_before else "N"), generated(current, "Y")
+    before, after = generated(prior, "Y" if was_current else "N"), generated(current, "Y")
     if not before or not after or not max(before, listed_date) < after <= observed_on:
-        return False
-    if current_before and before >= current_before:
-        return False
+        return None
+    if was_current and before >= listed_date:
+        return None
     # Only the live response is stored. The comparison cannot normalize article text.
     expected = prior
-    if not current_before:
+    if not was_current:
         expected = prior.replace("<현행여부>N</현행여부>".encode(), "<현행여부>Y</현행여부>".encode(), 1)
     expected = expected.replace(f"<생성일자>{before:%Y%m%d}</생성일자>".encode(),
                                 f"<생성일자>{after:%Y%m%d}</생성일자>".encode(), 1)
-    return expected == current
+    return before if expected == current else None
 
 
-def _confirmed_intervening_issue(listing: dict, earlier: dict) -> bool:
+def _still_missing(serial: str) -> bool:
+    """Probe a historical serial twice without replacing its cached XML."""
+    from .api_client import BACKOFF_BASE_SECONDS, NoResultError, _detail_response, sleep
+
+    for attempt in range(2):
+        if attempt:
+            sleep(BACKOFF_BASE_SECONDS)
+        try:
+            _detail_response("ID", serial)
+        except NoResultError:
+            continue
+        return False
+    return True
+
+
+def _confirmed_intervening_issues(listing: dict, earlier: dict, cached_on: date, published: Set[str]) -> bool:
     """A cached Y can predate the entire interval in which the issue was historical."""
     from .api_client import search_admrules
+    from .detail_xml import parse_detail
+    from .import_admrules import metadata_from_raw
 
     def history(title: str) -> list[dict]:
         result = search_admrules(query=title, history=True)
@@ -490,27 +507,51 @@ def _confirmed_intervening_issue(listing: dict, earlier: dict) -> bool:
                 or not rows or rows != history(earlier["행정규칙명"])):
             return False
         earlier_kind = prefix[1:] + earlier["행정규칙종류"]
-        first = _source_date(earlier, "발령일자")
-        if not first or sum(row.get("현행연혁구분") == "현행" for row in rows) != 1:
-            return False
-        # Treat an undated issuance as a possible intervening row.
-        rows = [row for row in rows if (_source_date(row, "발령일자") or first) >= first]
-    else:
-        rows = [row for row in rows if row.get("생성일자") == listing["생성일자"]]
-    if len(rows) != 2 or not kind:
+    first = _source_date(earlier, "발령일자")
+    if not first or not kind or sum(row.get("현행연혁구분") == "현행" for row in rows) != 1:
         return False
-    by_status = {row.get("현행연혁구분"): row for row in rows}
+    if any(not _source_date(row, "발령일자") for row in rows):
+        return False
+    rows = sorted((row for row in rows if _source_date(row, "발령일자") >= first),
+                  key=lambda row: _source_date(row, "발령일자"))
+    if len(rows) < 2 or (renamed and len(rows) != 2) or rows[-1].get("생성일자") != listing["생성일자"]:
+        return False
     fields = ("행정규칙일련번호", "행정규칙명", "소관부처명", "발령번호", "발령일자", "시행일자", "제개정구분코드")
-    for status, issue, expected_kind in (("현행", listing, kind), ("연혁", earlier, earlier_kind)):
-        row = by_status.get(status)
-        if not row or row.get("행정규칙종류") != expected_kind or any(row.get(k) != issue[k] for k in fields):
+    for row, issue, expected_kind in ((rows[0], earlier, earlier_kind), (rows[-1], listing, kind)):
+        if row.get("행정규칙종류") != expected_kind or any(row.get(k) != issue[k] for k in fields):
             return False
-    if renamed:
-        issued, listed = _source_date(listing, "발령일자"), _source_date(listing, "생성일자")
-        transition = _source_date(by_status["연혁"], "생성일자")
-        return (by_status["현행"].get("생성일자") == listing["생성일자"] and issued is not None
-                and listed is not None and transition is not None and issued <= transition <= listed)
-    return True
+    if rows[-1].get("현행연혁구분") != "현행" or any(row.get("현행연혁구분") != "연혁" for row in rows[:-1]):
+        return False
+    if not renamed and len(rows) == 2:
+        return rows[0].get("생성일자") == listing["생성일자"]
+
+    # Require a continuous sequence of published issuances. A missing current
+    # serial alone cannot justify skipping a still available intermediate one.
+    if cached_on >= _source_date(rows[1], "발령일자"):
+        return False
+    for previous, row in pairwise(rows):
+        issued = _source_date(row, "발령일자")
+        transition, updated = _source_date(previous, "생성일자"), _source_date(row, "생성일자")
+        effective, before = _source_date(row, "시행일자"), _source_date(previous, "시행일자")
+        if (not transition or not updated or not issued <= transition <= updated
+                or not before or not effective or before >= effective
+                or _source_date(previous, "발령일자") >= issued
+                or not row.get("행정규칙일련번호", "").isdecimal()
+                or int(previous["행정규칙일련번호"]) >= int(row["행정규칙일련번호"])):
+            return False
+    for previous, row in pairwise(rows[:-1]):
+        serial = row["행정규칙일련번호"]
+        raw = cache.get_detail(serial) if serial in published else None
+        if not raw or b"\0" in raw or not has_current_content(raw):
+            return False
+        meta = metadata_from_raw(raw)
+        if (meta["현행여부"] != "Y" or is_repeal_revision(meta) or meta["행정규칙ID"] != listing["행정규칙ID"]
+                or meta["행정규칙종류"] != earlier["행정규칙종류"] or row.get("행정규칙종류") != kind
+                or any(not meta[k] or row.get(k) != meta[k] for k in fields)
+                or any(meta[k] != listing[k] for k in ("행정규칙명", "소관부처명"))
+                or parse_detail(raw).findtext("행정규칙기본정보/생성일자") != previous["생성일자"]):
+            return False
+    return all(_still_missing(row["행정규칙일련번호"]) for row in rows[1:-1])
 
 
 def _confirmed_replacement(listing: dict, replacement: bytes, observed_on: date,
@@ -547,13 +588,10 @@ def _confirmed_replacement(listing: dict, replacement: bytes, observed_on: date,
             return None
         originals = list(cache.superseded_details(serial)) if cached == replacement else [cached]
         renamed = listing["행정규칙명"] != new["행정규칙명"]
-        if renamed or not any(_restored_bytes_match(raw, replacement, generated, observed_on) for raw in originals):
-            cutoff = _source_date(listing, "발령일자") if renamed else generated
-            predates = cutoff and any(
-                _restored_bytes_match(raw, replacement, generated, observed_on, current_before=cutoff)
-                for raw in originals
-            )
-            if not predates or not _confirmed_intervening_issue(listing, new):
+        if renamed or not any(_matched_generation(raw, replacement, generated, observed_on) for raw in originals):
+            dates = (_matched_generation(raw, replacement, generated, observed_on, was_current=True) for raw in originals)
+            cached_on = min((day for day in dates if day), default=None)
+            if not cached_on or not _confirmed_intervening_issues(listing, new, cached_on, published):
                 return None
     elif cached is not None and cached != replacement:
         return None

@@ -720,6 +720,81 @@ def test_restoration_after_an_agency_prefix_change(server, tmp_path, monkeypatch
 
 
 @pytest.mark.parametrize("fault", [
+    None, "available", "second-available", "middle-unpublished", "missing-cache", "type", "foreign",
+    "wrong-generation", "wrong-number", "same-date", "late-history", "stale", "missing-history", "extra-current",
+    "malformed", "wrong-serial", "missing-body", "history-only",
+])
+def test_restoration_past_an_unavailable_intermediate_issuance(server, tmp_path, monkeypatch, fault):
+    listed, prior, restored = _restored_rule(server)
+    replies, calls, history, current, published = server
+    prior = prior.replace(b">N<", b">Y<")
+    if fault == "stale":
+        prior = prior.replace(b"20010611", b"20230510")
+    # Serial 1 was current until 2, which was current until 3. The list still selects 3.
+    middle = listed.replace(b"19950501", b"20230501").replace(b"20230605", b"20230502")
+    if fault == "missing-body":
+        middle = middle.split("<조문내용>".encode())[0] + b"</AdmRulService>"
+    if fault == "history-only":
+        middle = middle.replace(b">Y<", b">N<")
+    listed = listed.replace(b">2<", b">3<").replace(b">31<", b">32<").replace(b"19950501", b"20230601")
+    history[0]["생성일자"] = "20230502"
+    history[1].update({"현행연혁구분": "연혁", "발령일자": "20230501", "시행일자": "20230501", "생성일자": "20230603"})
+    current[0].update({"행정규칙일련번호": "3", "발령일자": "20230601", "시행일자": "20230601", "발령번호": "32"})
+    history.append(current[0].copy())
+    published.add("3")
+    cache.put_detail("1", prior)
+    cache.put_detail("2", middle)
+    cache.put_detail("3", listed)
+    replies["3"] = [NO_RESULT]
+    replies["2"] = [NO_RESULT]
+    rows = [x.copy() for x in history]
+    if fault == "available":
+        replies["2"] = [middle]
+    if fault == "second-available":
+        replies["2"] = [NO_RESULT, middle]
+    if fault == "malformed":
+        replies["2"] = [NO_RESULT, b"<broken>"]
+    if fault == "wrong-serial":
+        rows[1]["행정규칙일련번호"] = "1"
+    if fault == "middle-unpublished":
+        published.remove("2")
+    if fault == "missing-cache":
+        monkeypatch.setattr(cache, "get_detail", lambda n, get=cache.get_detail: None if n == "2" else get(n))
+    if fault == "type":
+        rows[1]["행정규칙종류"] = "예규"
+    if fault == "foreign":
+        rows[1]["소관부처명"] = "다른부처"
+    if fault == "wrong-generation":
+        rows[0]["생성일자"] = "20230503"
+    if fault == "wrong-number":
+        rows[1]["발령번호"] = "77"
+    if fault == "same-date":
+        rows[1]["발령일자"] = "20230601"
+    if fault == "late-history":
+        rows[1]["생성일자"] = "20230606"
+    if fault == "missing-history":
+        rows[1].pop("생성일자")
+    if fault == "extra-current":
+        rows[1]["현행연혁구분"] = "현행"
+    monkeypatch.setattr(api_client, "search_admrules", lambda **kw: {"totalCnt": len(rows), "admrules": rows[::-1]})
+    before = snapshot.write_current_snapshot(current, history_entries=history)
+    if fault:
+        with pytest.raises(ElementTree.ParseError if fault == "malformed" else api_client.NoResultError):
+            snapshot.write_current_snapshot(current, history_entries=history, repo=tmp_path, workers=1,
+                                            published_serials=published, verify_current=True)
+        assert snapshot.load_current_snapshot() == before
+        assert cache.get_detail("1") == prior and cache.get_detail("3") == listed
+        assert not list(cache.superseded_details("1"))
+        return
+    for full in (True, False):
+        fetch_cache.refresh(published_repo=tmp_path, workers=1, verify_current=full, skip_quota_check=True)
+        assert snapshot.load_current_snapshot()["rules"] == {"72": "1"}
+        assert cache.get_detail("1") == restored and cache.get_detail("2") == middle and cache.get_detail("3") == listed
+        assert list(cache.superseded_details("1")) == [prior]
+    assert calls == {"3": 4, "2": 4, "72": 2, "1": 2, "규칙 2": 2}
+
+
+@pytest.mark.parametrize("fault", [
     "unpublished", "stale", "future", "missing-date", "different-id", "title-lookup", "serial-lookup",
     "body-change", "repeal", "already-current", "no-proof", "agency", "unknown-status", "malformed",
     "missing-title", "bad-archive", "changed-list", "ambiguous-flag", "missing-listed-date",
