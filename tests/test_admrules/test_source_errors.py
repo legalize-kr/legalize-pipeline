@@ -795,6 +795,60 @@ def test_restoration_after_an_agency_prefix_change(server, tmp_path, monkeypatch
 
 
 @pytest.mark.parametrize("fault", [
+    None, "agency", "number", "split-pair", "missing", "type", "prefix", "suffix", "heading", "generation",
+    "extra", "truncated", "stale", "wrong-issue", "other-current", "title", "empty", "duplicate",
+])
+def test_restoring_a_joint_issue_after_a_ministry_change(server, tmp_path, monkeypatch, fault):
+    listed, earlier, restored = _restored_rule(server)
+    replies, _, history, current, _ = server
+    listed = listed.replace(b"19950501", b"20230601")
+    current[0].update({"행정규칙종류": "국무총리훈령", "발령일자": "20230601", "시행일자": "20230601"})
+    history[1] = current[0].copy()
+    history[0].update({"소관부처명": "국무총리,다른부", "발령번호": "27,15", "생성일자": "20230604",
+                       "행정규칙종류": "구기관훈령,다른부훈령"})
+    heading = "\u2299구기관 훈령 제27호" if fault != "heading" else "본문 속 구기관 훈령 제27호"
+    addition = f"<개정문><개정문내용>\n{heading}\n\n원문</개정문내용></개정문></AdmRulService>".encode()
+    earlier = earlier.replace(b">N<", b">Y<").replace(b"</AdmRulService>", addition)
+    restored = restored.replace(b"</AdmRulService>", addition)
+    if fault == "stale":
+        earlier = earlier.replace(b"20010611", b"20230602")
+    cache.put_detail("1", earlier)
+    cache.put_detail("2", listed)
+    replies["72"] = replies["1"] = replies["규칙 2"] = [restored]
+    previous = snapshot.write_current_snapshot(current, history_entries=history)
+
+    def search(*, query, history):
+        assert history and query == "규칙 2"
+        old, latest = [v.copy() for v in server[2]]
+        old.update({
+            "agency": {"소관부처명": "다른부,국무총리"}, "number": {"발령번호": "15,27"},
+            "split-pair": {"발령번호": "27"}, "missing": {"행정규칙종류": "구기관훈령"},
+            "type": {"행정규칙종류": "구기관고시,다른부훈령"}, "prefix": {"행정규칙종류": "다른기관훈령,다른부훈령"},
+            "suffix": {"행정규칙종류": "구기관훈령,다른부고시"}, "generation": {"생성일자": "20230531"},
+            "wrong-issue": {"행정규칙일련번호": "11"}, "other-current": {"현행연혁구분": "현행"},
+            "title": {"행정규칙명": "다른 규칙"}, "empty": {"발령번호": "27,"},
+            "duplicate": {"소관부처명": "국무총리,국무총리"},
+        }.get(fault, {}))
+        rows = [old, latest]
+        if fault == "extra":
+            rows.append({**old, "행정규칙일련번호": "3", "발령일자": "20230501"})
+        return {"admrules": rows, "totalCnt": len(rows) + (fault == "truncated")}
+
+    monkeypatch.setattr(api_client, "search_admrules", search)
+    if fault:
+        with pytest.raises(api_client.NoResultError):
+            fetch_cache.refresh(published_repo=tmp_path, workers=1, verify_current=True, skip_quota_check=True)
+        assert snapshot.load_current_snapshot() == previous and not list(cache.superseded_details("1"))
+        assert cache.get_detail("1") == earlier and cache.get_detail("2") == listed
+        return
+    for full in (True, False):
+        fetch_cache.refresh(published_repo=tmp_path, workers=1, verify_current=full, skip_quota_check=True)
+        assert snapshot.load_current_snapshot()["rules"] == {"72": "1"}
+        assert cache.get_detail("1") == restored and cache.get_detail("2") == listed
+        assert list(cache.superseded_details("1")) == [earlier]
+
+
+@pytest.mark.parametrize("fault", [
     None, "available", "second-available", "middle-unpublished", "missing-cache", "type", "foreign",
     "wrong-generation", "wrong-number", "same-date", "late-history", "stale", "missing-history", "extra-current",
     "malformed", "wrong-serial", "missing-body", "history-only",

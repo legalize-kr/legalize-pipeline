@@ -493,7 +493,25 @@ def _still_missing(serial: str) -> bool:
     return True
 
 
-def _confirmed_intervening_issues(listing: dict, earlier: dict, cached_on: date, published: Set[str]) -> bool:
+def _joint_issuance_matches(row: dict, earlier: dict, raw: bytes) -> bool:
+    """A former ministry name in a joint list must agree with the original notice heading."""
+    from .api_client import _matches_issuance
+    from .detail_xml import parse_detail
+
+    root = parse_detail(raw)
+    agencies = [s.strip() for s in row.get("소관부처명", "").split(",")]
+    labels = [s.strip() for s in row.get("행정규칙종류", "").split(",")]
+    kind = earlier["행정규칙종류"]
+    if (len(agencies) < 2 or len(set(agencies)) != len(agencies) or len(labels) != len(agencies)
+            or any(not s.endswith(kind) or not s.removesuffix(kind).strip() for s in labels)
+            or not _matches_issuance(root, row)):
+        return False
+    heading = root.findtext("개정문/개정문내용", "").strip().partition("\n")[0].strip()
+    issuer = labels[0].removesuffix(kind)
+    return heading == f"\u2299{issuer} {kind} 제{earlier['발령번호']}호"
+
+
+def _confirmed_intervening_issues(listing: dict, raw: bytes, cached_on: date, published: Set[str]) -> bool:
     """A cached Y can predate the entire interval in which the issue was historical."""
     from .api_client import search_admrules
     from .detail_xml import parse_detail
@@ -505,6 +523,7 @@ def _confirmed_intervening_issues(listing: dict, earlier: dict, cached_on: date,
             return []
         return [row for row in result["admrules"] if row.get("행정규칙ID") == listing["행정규칙ID"]]
 
+    earlier = metadata_from_raw(raw)
     rows = history(listing["행정규칙명"])
     kind = listing.get("행정규칙종류")
     earlier_kind = kind
@@ -527,13 +546,21 @@ def _confirmed_intervening_issues(listing: dict, earlier: dict, cached_on: date,
                   key=lambda row: _source_date(row, "발령일자"))
     if len(rows) < 2 or (renamed and len(rows) != 2) or rows[-1].get("생성일자") != listing["생성일자"]:
         return False
+    joint = "," in rows[0].get("소관부처명", "")
+    if joint:
+        if (renamed or len(rows) != 2 or kind != listing["소관부처명"] + earlier["행정규칙종류"]
+                or not _joint_issuance_matches(rows[0], earlier, raw)):
+            return False
+        # Only the first agency and issue number are present in the detail.
+        earlier = {**earlier, "소관부처명": rows[0]["소관부처명"], "발령번호": rows[0]["발령번호"]}
+        earlier_kind = rows[0]["행정규칙종류"]
     fields = ("행정규칙일련번호", "행정규칙명", "소관부처명", "발령번호", "발령일자", "시행일자", "제개정구분코드")
     for row, issue, expected_kind in ((rows[0], earlier, earlier_kind), (rows[-1], listing, kind)):
         if row.get("행정규칙종류") != expected_kind or any(row.get(k) != issue[k] for k in fields):
             return False
     if rows[-1].get("현행연혁구분") != "현행" or any(row.get("현행연혁구분") != "연혁" for row in rows[:-1]):
         return False
-    if not renamed and len(rows) == 2:
+    if not renamed and not joint and len(rows) == 2:
         return rows[0].get("생성일자") == listing["생성일자"]
 
     # Require a continuous sequence of published issuances. A missing current
@@ -602,7 +629,7 @@ def _confirmed_replacement(listing: dict, replacement: bytes, observed_on: date,
         if renamed or not any(_matched_generation(raw, replacement, generated, observed_on) for raw in originals):
             dates = (_matched_generation(raw, replacement, generated, observed_on, was_current=True) for raw in originals)
             cached_on = min((day for day in dates if day), default=None)
-            if not cached_on or not _confirmed_intervening_issues(listing, new, cached_on, published):
+            if not cached_on or not _confirmed_intervening_issues(listing, replacement, cached_on, published):
                 return None
     elif cached is not None and cached != replacement:
         return None

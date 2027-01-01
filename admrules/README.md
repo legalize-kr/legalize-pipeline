@@ -136,8 +136,8 @@ and effective dates. Its previous XML must match byte for byte except for
 `현행여부` changing from `N` to `Y` and a generation date newer than both
 originals and no later than the observation date. A cached `Y` from before the
 listed revision's generation date can miss that entire transition. In that
-case only the generation date may differ. For an adjacent issue with the
-same title, a complete history search must pair the two issuances on the
+case only the generation date may differ. For an adjacent single-agency issue
+with the same title, a complete history search must pair the two issuances on the
 listing's generation date, with the earlier one historical and the later one current.
 
 If several later issues of the same title disappeared, each intermediate
@@ -156,6 +156,13 @@ The cached `Y` must predate the later issuance. The two issues must be consecuti
 at the end of that history, with one current row. The earlier issue's historical
 row must have been generated between the later issue date and its listing date,
 inclusive. The title lookup for the restored XML uses the earlier title.
+
+An earlier joint issuance with an unchanged title can also have a separate
+history generation date. The same adjacency and date checks apply. Lists of
+agencies, issue numbers and type labels must align, with distinct agencies
+and a common rule type. The first agency and number must match the detail.
+The first issuing ministry's historical name, type and number must match the
+opening line of the amendment text in the original XML.
 
 The collector preserves the prior bytes under `superseded/` and records
 `restored_current_revision`.
