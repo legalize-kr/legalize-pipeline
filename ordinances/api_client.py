@@ -41,6 +41,16 @@ class UpstreamXMLFailure(RepeatedSourceError):
     description = "upstream CDATA error for ordinance MST"
 
 
+class MissingArchive(RepeatedSourceError):
+    """Two empty HTTP 404s and a different ID response need full inventory checks."""
+
+    description = "empty HTTP 404 for ordinance MST"
+
+    def __init__(self, serial: str, by_id: bytes):
+        super().__init__(serial, b"")
+        self.successor_sha256 = hashlib.sha256(by_id).hexdigest()
+
+
 class IncompleteSourceXML(RepeatedSourceError):
     description = "upstream EOF for ordinance MST"
 
@@ -157,6 +167,11 @@ def search_ordinances(
     return {"totalCnt": int(root.findtext("totalCnt")), "page": page, "ordinances": items, "raw_xml": raw}
 
 
+def _empty_404(exc: Exception) -> bool:
+    return (isinstance(exc, requests.HTTPError) and exc.response is not None
+            and exc.response.status_code == 404 and exc.response.content == b"")
+
+
 def get_ordinance_detail(
     ordinance_id: str,
     *,
@@ -208,14 +223,34 @@ def get_ordinance_detail(
             raise RuntimeError(f"Cannot substitute an ID response for a repeal MST={mst}") from exc
         if isinstance(exc, IncompleteSourceXML) and not cache.matches_detail(raw, ordinance_id, mst):
             raise PendingXML(exc, raw) from exc
+        via = f"ID={ordinance_id}"
+        if _empty_404(exc) and not cache.matches_detail(raw, ordinance_id, mst):
+            # ID can point to a later issuance. Give the exact MST one last
+            # chance before asking the full history run to verify the gap.
+            try:
+                raw = live_detail(ordinance_id, mst=mst, on_request_attempt=on_request_attempt, max_retries=0)
+            except (requests.HTTPError, NoResultError) as second:
+                if _empty_404(second):
+                    raise MissingArchive(mst, raw) from second
+                raise RuntimeError(f"Changed ordinance XML response for MST={mst}") from second
+            via = "a fresh MST lookup"
         validate_recovery(row, raw, strict=True)
-        logger.warning("Checked ordinance MST=%s via ID=%s", mst, ordinance_id)
+        logger.warning("Checked ordinance MST=%s via %s", mst, via)
     if publication_entry and not cache.matches_detail(raw, ordinance_id, mst, publication_entry):
         raise RuntimeError(f"Ordinance detail does not match the listed issuance for MST={mst}")
     if retry_entry:
         validate_recovery(retry_entry, raw, strict=True)
     cache.put_detail(cache_key, raw, historical=historical)
     return raw
+
+
+def confirm_archive_gap(serial: str, attempt: Callable[[], None]) -> None:
+    """An empty JSON object can corroborate an XML gap. Never import it."""
+    params = {"target": "ordin", "MST": serial, "type": "JSON"}
+    response = _request(f"{LAW_API_BASE}/lawService.do", params, on_attempt=attempt,
+                        max_retries=0, timeout=DETAIL_REQUEST_TIMEOUT_SECONDS)
+    if response.content.strip() != b"{}":
+        raise RuntimeError(f"Unconfirmed ordinance JSON response for MST={serial}")
 
 
 def live_detail(

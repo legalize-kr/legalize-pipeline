@@ -13,7 +13,7 @@ from pathlib import Path
 from core.inventory import check_page, retry_inventory
 
 from . import cache, checkpoint, deferred_revisions
-from .api_client import NoResultError, live_detail, search_ordinances, validate_recovery
+from .api_client import NoResultError, confirm_archive_gap, live_detail, search_ordinances, validate_recovery
 from .git_engine import committed_metadata
 
 logger = logging.getLogger(__name__)
@@ -21,6 +21,11 @@ SERIAL = "자치법규일련번호"
 IDENTITY = "자치법규ID"
 DAY = "공포일자"
 ORG = "지자체기관명"
+ISSUANCE_FIELDS = (IDENTITY, SERIAL, DAY, ORG, "자치법규명", "자치법규종류", "제개정구분명", "공포번호", "시행일자")
+
+
+def _same_issuance(a: dict, b: dict) -> bool:
+    return all(a.get(key) == b.get(key) for key in ISSUANCE_FIELDS)
 
 
 def _published_metadata(repo: Path) -> tuple[set[str], dict[str, tuple[str, int]]]:
@@ -79,7 +84,7 @@ def _control(row: dict, candidates: list[dict]) -> dict:
     return nearest
 
 
-def verify(errors: dict[str, str], history: list[dict], current: list[dict],
+def verify(errors: dict[str, tuple[str, str | None]], history: list[dict], current: list[dict],
            repo: Path, attempt: Callable[[], None]) -> dict[str, dict]:
     published = published_serials(repo)
     if not current or any(not row.get(SERIAL) or not row.get(IDENTITY) for row in current):
@@ -106,13 +111,16 @@ def verify(errors: dict[str, str], history: list[dict], current: list[dict],
             controls[row[ORG]].append(row)
 
     verified = {}
-    healthy = set()
+    healthy = {}
+    prior = cache.load_unresolved()
 
-    def probe(item: dict) -> None:
-        if item[SERIAL] not in healthy:
+    def probe(item: dict, *, strict: bool = False) -> str:
+        key = (item[SERIAL], strict)
+        if key not in healthy:
             raw = live_detail(item[IDENTITY], mst=item[SERIAL], on_request_attempt=attempt)
-            validate_recovery(item, raw)
-            healthy.add(item[SERIAL])
+            validate_recovery(item, raw, strict=strict)
+            healthy[key] = hashlib.sha256(raw).hexdigest()
+        return healthy[key]
 
     for serial, row in rows.items():
         if (not all(row.get(k) for k in (IDENTITY, ORG, DAY, "자치법규종류", "제개정구분명"))
@@ -120,8 +128,14 @@ def verify(errors: dict[str, str], history: list[dict], current: list[dict],
             raise RuntimeError(f"Cannot defer ordinance {serial}")
         identity = row[IDENTITY]
         family = versions[identity]
+        digest, successor_digest = errors[serial]
+        reason = "upstream_http_404" if successor_digest else "upstream_invalid_xml_character"
+        if serial in prior and prior[serial]["reason"] != reason:
+            raise RuntimeError(f"Changed upstream error for ordinance {serial}")
         if len(active[identity]) > 1:
             raise RuntimeError(f"Ambiguous ordinance inventory for {serial}")
+        if successor_digest and not active[identity]:
+            raise RuntimeError(f"Missing current ordinance for archive MST={serial}")
         if not active[identity] and not any(r[DAY] > row[DAY] for r in family):
             repeals = [r for r in family if r[DAY] == row[DAY] and r["제개정구분명"] == "폐지"]
             if len(family) > 1 and not repeals:
@@ -133,14 +147,21 @@ def verify(errors: dict[str, str], history: list[dict], current: list[dict],
             successor = max(active[identity] or family, key=lambda r: r[DAY])
             if successor[DAY] <= row[DAY] or successor[SERIAL] in errors:
                 raise RuntimeError(f"No verified successor to ordinance {serial}")
-            probe(successor)
+            observed = probe(successor, strict=bool(successor_digest))
+            if successor_digest:
+                if (successor[SERIAL] not in published or observed != successor_digest
+                        or not any(_same_issuance(item, successor) for item in family)):
+                    raise RuntimeError(f"Conflicting ordinance successor for archive MST={serial}")
+                confirm_archive_gap(serial, attempt)
+                logger.info("Confirmed archive gap for ID=%s MST=%s against published MST=%s sha256=%s",
+                            identity, serial, successor[SERIAL], observed)
 
         control = _control(row, controls[row[ORG]])
         probe(control)
-        verified[serial] = {"id": identity, "reason": "upstream_invalid_xml_character",
-                            "sha256": errors[serial], "checked_at": datetime.now(UTC).isoformat()}
-        logger.warning("Unresolved historical ordinance MST=%s: upstream CDATA error, control=%s; will retry",
-                       serial, control[SERIAL])
+        verified[serial] = {"id": identity, "reason": reason, "sha256": digest,
+                            "checked_at": datetime.now(UTC).isoformat()}
+        logger.warning("Unresolved historical ordinance MST=%s: %s, control=%s; will retry",
+                       serial, "upstream HTTP 404" if successor_digest else "upstream CDATA error", control[SERIAL])
     return verified
 
 
@@ -153,7 +174,7 @@ def reconcile(pending: dict[str, dict], history: list[dict]) -> None:
             raise RuntimeError(f"Unresolved ordinance missing or changed in history: {serial}")
         raw = cache.get_detail(serial, historical=True)
         if raw is not None:
-            validate_recovery(row, raw, strict=pending[serial]["reason"] == "upstream_xml_eof")
+            validate_recovery(row, raw, strict=pending[serial]["reason"] != "upstream_invalid_xml_character")
             del pending[serial]
 
 
@@ -180,10 +201,6 @@ def verify_pending(errors: dict[str, tuple[str, str | None]], entries: list[dict
     rows = [r for r in entries if r.get(SERIAL) in errors]
     if len(rows) != len(errors) or {r[SERIAL] for r in rows} != errors.keys() or protected.intersection(errors):
         raise RuntimeError("Cannot defer protected or unlisted ordinance XML")
-    fields = (IDENTITY, SERIAL, DAY, ORG, "자치법규명", "자치법규종류", "제개정구분명", "공포번호", "시행일자")
-
-    def matches(a, b):
-        return all(a.get(key) == b.get(key) for key in fields)
 
     @lru_cache(maxsize=8)
     @retry_inventory
@@ -218,7 +235,7 @@ def verify_pending(errors: dict[str, tuple[str, str | None]], entries: list[dict
             if (item[IDENTITY] == row[IDENTITY] or item[IDENTITY] in controls or item[SERIAL] in errors
                     or "폐지" in item["제개정구분명"] or (not prior and item["공포번호"] != row["공포번호"])
                     or not all(item[k] == row[k] for k in (ORG, DAY, "자치법규종류"))
-                    or not any(matches(item, other) for other in daily_history)):
+                    or not any(_same_issuance(item, other) for other in daily_history)):
                 continue
             if probe(item, control=True):
                 controls[item[IDENTITY]] = item[SERIAL]
@@ -230,7 +247,7 @@ def verify_pending(errors: dict[str, tuple[str, str | None]], entries: list[dict
     for row in rows:
         serial = row[SERIAL]
         kind = row["제개정구분명"]
-        if (not all(row.get(k) for k in fields) or kind not in {"일부개정", "전부개정", "폐지", "일괄개정"}
+        if (not all(row.get(k) for k in ISSUANCE_FIELDS) or kind not in {"일부개정", "전부개정", "폐지", "일괄개정"}
                 or not serial.isdecimal() or not row[IDENTITY].isdecimal()
                 or cache.get_detail(serial, historical=True) is not None):
             raise RuntimeError(f"Cannot defer ordinance XML for MST={serial}")
@@ -239,7 +256,7 @@ def verify_pending(errors: dict[str, tuple[str, str | None]], entries: list[dict
         history = [r for r in listing(row["자치법규명"], "2") if r[IDENTITY] == row[IDENTITY]]
         daily_history = listing("", "2", row[DAY])
         dated = [r for r in daily_history if r[SERIAL] == serial]
-        if len(dated) != 1 or not matches(dated[0], row):
+        if len(dated) != 1 or not _same_issuance(dated[0], row):
             raise RuntimeError(f"Unconfirmed ordinance on promulgation date for MST={serial}")
 
         prior = latest.get(row[IDENTITY])
@@ -264,7 +281,7 @@ def verify_pending(errors: dict[str, tuple[str, str | None]], entries: list[dict
         indexed = {r[SERIAL]: r for r in pending}
         if (serial not in indexed or len(indexed) != len(pending) or len(indexed) != len(family)
                 or indexed.keys() != {r[SERIAL] for r in family}
-                or any(not matches(indexed[r[SERIAL]], r) for r in family)):
+                or any(not _same_issuance(indexed[r[SERIAL]], r) for r in family)):
             raise RuntimeError(f"Inconsistent unpublished ordinance history for MST={serial}")
 
         # The ID endpoint can return a later issuance, including one on the
@@ -275,8 +292,8 @@ def verify_pending(errors: dict[str, tuple[str, str | None]], entries: list[dict
         if id_digest is None:
             if current or same_id or newest[SERIAL] != serial:
                 raise RuntimeError(f"Inconsistent ID absence for MST={serial}")
-        elif (kind == "폐지" or len(current) != 1 or not matches(current[0], newest)
-              or (newest[DAY] == row[DAY] and (len(same_id) != 1 or not matches(same_id[0], newest)))
+        elif (kind == "폐지" or len(current) != 1 or not _same_issuance(current[0], newest)
+              or (newest[DAY] == row[DAY] and (len(same_id) != 1 or not _same_issuance(same_id[0], newest)))
               or (newest[SERIAL] == serial and id_digest != digest)):
             raise RuntimeError(f"Conflicting current ordinance for MST={serial}")
         if newest[SERIAL] != serial:

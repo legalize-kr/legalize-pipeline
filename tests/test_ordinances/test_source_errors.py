@@ -65,6 +65,8 @@ def batch(tmp_path, monkeypatch):
             payload = "".join("<law>" + "".join(f"<{k}>{v}</{k}>" for k, v in row.items()) + "</law>" for row in rows)
             return response(f"<OrdinSearch><totalCnt>{len(rows)}</totalCnt><page>1</page>{payload}</OrdinSearch>".encode())
         key = params.get("MST") or "ID:" + params["ID"]
+        if params["type"] == "JSON":
+            key = "JSON:" + key
         calls.append(key)
         body = replies[key]
         if isinstance(body, list):
@@ -385,6 +387,92 @@ def test_inactivity_check_accounts_for_each_http_attempt_once(batch):
 
 def listed_rule():
     return CURRENT | {"자치법규명": "테스트군 규칙", "공포번호": "12", "시행일자": "20060322"}
+
+
+@pytest.fixture
+def missing_archive(batch):
+    run, history, current, replies, calls = batch
+    history[0] = OLD | {"자치법규명": "이전 규칙", "공포번호": "1", "시행일자": OLD["공포일자"]}
+    history[1] = current[0] = listed_rule()
+    replies.update({"123456": response(b"", 404), "JSON:123456": b"{}",
+                    "ID:10": detail(current[0]), "123457": detail(current[0])})
+    return batch
+
+
+@pytest.mark.parametrize("known_missing", [False, True])
+def test_repeated_empty_404_for_unpublished_history_is_retried(missing_archive, monkeypatch, known_missing):
+    run, history, _, replies, calls = missing_archive
+    if known_missing:
+        cache.add_no_result_serial("123456")
+        monkeypatch.setattr(fetch_cache, "scheduled_rechecks", lambda _: {"123456"})
+        cache.put_detail("123457", replies["123457"], historical=True)
+        cache.put_detail("234567", replies["234567"], historical=True)
+    run()
+    assert cache.load_unresolved()["123456"]["reason"] == "upstream_http_404"
+    assert calls.count("123456") >= 2 and {"JSON:123456", "ID:10", "123457", "234567"} <= set(calls)
+    assert cache.get_detail("123456", historical=True) is None
+    assert not cache.load_no_result_serials() and "123456" not in checkpoint.get_processed_ids()
+    monkeypatch.setattr(fetch_cache, "scheduled_rechecks", lambda _: set())
+    replies["123456"] = detail(history[0])
+    run()
+    assert not cache.load_unresolved()
+    assert cache.get_detail("123456", historical=True) == detail(history[0])
+
+
+def test_exact_mst_recovers_during_archive_check(missing_archive):
+    run, history, _, replies, calls = missing_archive
+    expected = detail(history[0])
+    replies["123456"] = [response(b"", 404), response(b"", 404), expected]
+    run()
+    assert calls == ["123456", "123456", "ID:10", "123456"]
+    assert cache.get_detail("123456", historical=True) == expected
+    assert not cache.load_unresolved() and not cache.load_no_result_serials()
+
+
+@pytest.mark.parametrize("conflict", [
+    "published", "current", "no-current", "no-control", "changed-xml", "different-successor",
+    "json-detail", "json-error", "nonempty-404", "not-later", "changed-error", "filtered",
+    "unpublished-successor", "changed-absence", "no-successor-in-history", "conflicting-issuance",
+])
+def test_404_without_independent_archive_proof_fails(missing_archive, monkeypatch, conflict):
+    run, history, current, replies, _ = missing_archive
+    if conflict == "published":
+        monkeypatch.setattr(source_errors, "published_serials", lambda _: {"123456", "123457"})
+    elif conflict == "unpublished-successor":
+        monkeypatch.setattr(source_errors, "published_serials", lambda _: {"234567"})
+    elif conflict == "conflicting-issuance":
+        history[1] = current[0] | {"공포번호": "99"}
+    elif conflict == "no-successor-in-history":
+        history.pop(1)
+    elif conflict == "current":
+        current[0] = history[0]
+    elif conflict == "no-current":
+        current.pop(0)
+    elif conflict == "no-control":
+        history.remove(CONTROL)
+    elif conflict == "changed-xml":
+        replies["123456"] = [response(b"", 404), response(b"", 404), response(b"", 500)] * 2
+    elif conflict == "changed-absence":
+        missing = "<Law>일치하는 자치법규가 없습니다.</Law>".encode()
+        replies["123456"] = [response(b"", 404), response(b"", 404), missing] * 2
+    elif conflict == "different-successor":
+        replies["123457"] = detail(current[0], "다른 원문")
+    elif conflict == "json-detail":
+        replies["JSON:123456"] = b'{"LawService":{}}'
+    elif conflict == "json-error":
+        replies["JSON:123456"] = response(b"{}", 503)
+    elif conflict == "nonempty-404":
+        replies["123456"] = response(b"<html>Error</html>", 404)
+    elif conflict == "not-later":
+        history[0] = history[0] | {"공포일자": CURRENT["공포일자"]}
+    elif conflict == "changed-error":
+        cache.save_unresolved({"123456": {"id": "10", "reason": "upstream_invalid_xml_character",
+                                          "sha256": "a" * 64, "checked_at": "2026-10-01"}})
+    before = cache.load_unresolved()
+    with pytest.raises((SystemExit, RuntimeError, requests.HTTPError)):
+        run(*(["--limit", "1"] if conflict == "filtered" else []))
+    assert cache.load_unresolved() == before and not cache.load_no_result_serials()
+    assert cache.get_detail("123456", historical=True) is None
 
 
 @pytest.mark.parametrize("failure", ["xml", "404", "502", "timeout", "disconnect"])

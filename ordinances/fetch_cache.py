@@ -22,6 +22,7 @@ from . import (
     source_errors,
 )
 from .api_client import (
+    MissingArchive,
     NoResultError,
     PendingXML,
     UpstreamXMLFailure,
@@ -289,7 +290,7 @@ def _fetch_detail_task(
     except DailyQuotaExhausted:
         raise
     except Exception as exc:
-        if isinstance(exc, (UpstreamXMLFailure, PendingXML)) and not refresh:
+        if isinstance(exc, (UpstreamXMLFailure, MissingArchive, PendingXML)) and not refresh:
             raise
         if (
             isinstance(exc, requests.HTTPError)
@@ -326,7 +327,7 @@ def fetch_details(
     limit: int | None = None,
     *,
     refresh_cached: bool = False,
-    source_failures: dict[str, str] | None = None,
+    source_failures: dict[str, tuple[str, str | None]] | None = None,
     pending_xml: dict[str, tuple[str, str | None]] | None = None,
     failed_entries: list[dict] | None = None,
     recovery: bool = False,
@@ -385,11 +386,13 @@ def fetch_details(
                         recovered_xml.add(serial)
                     elif success is False and failed_entries is not None:
                         failed_entries.append(entry)
-                except (UpstreamXMLFailure, PendingXML) as exc:
+                except (UpstreamXMLFailure, MissingArchive, PendingXML) as exc:
                     if isinstance(exc, PendingXML) and pending_xml is not None:
                         pending_xml[exc.serial] = exc.digests
                     elif isinstance(exc, UpstreamXMLFailure) and source_failures is not None:
-                        source_failures[exc.serial] = exc.sha256
+                        source_failures[exc.serial] = (exc.sha256, None)
+                    elif isinstance(exc, MissingArchive) and source_failures is not None:
+                        source_failures[exc.serial] = (exc.sha256, exc.successor_sha256)
                     else:
                         logger.error("%s", exc)
                         counter.inc("errors")
@@ -563,7 +566,7 @@ def main() -> None:
             checkpoint.clear_processed(set(verified))
         source_errors.reconcile(unresolved, entries)
         if args.max_new_details == 1:
-            # Both EOF and CDATA failures must yield the only slot after a retry.
+            # A pending revision must yield the only slot after a retry.
             retried = previously_pending.intersection(r.get("자치법규일련번호") for r in fetch_entries)
             for serial, record in unresolved.items():
                 if serial in retried:
@@ -571,6 +574,10 @@ def main() -> None:
                 else:
                     record.pop("fresh_next", None)
         cache.save_unresolved(unresolved)
+        # A corroborated archive gap must stay eligible on every full fetch.
+        stale = cache.load_no_result_serials().intersection(unresolved)
+        if stale:
+            cache.clear_no_result_serials(stale)
     logger.info(
         "ordinance fetch done: cached=%s fetched=%s no_result=%s known_failures=%s unresolved_history=%s errors=%s",
         cached,
