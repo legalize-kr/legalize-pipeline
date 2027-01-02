@@ -318,6 +318,29 @@ def test_single_slot_retry_cannot_starve_new_work(batch):
     assert calls.count("123456") == 6
 
 
+@pytest.mark.parametrize("limit", ["1", "2"])
+@pytest.mark.parametrize("retry", ["empty", "no-result"])
+def test_scheduled_rechecks_leave_room_for_a_new_detail(batch, monkeypatch, limit, retry):
+    run, _, _, _, _ = batch
+    run()
+    run()
+    assert cache.load_unresolved()["123456"]["fresh_next"]
+    monkeypatch.setattr(fetch_cache, "scheduled_rechecks", lambda _: {"234567"})
+    if retry == "empty":
+        cache.put_detail("234567", detail(CONTROL, ""), historical=True)
+    else:
+        cache.add_no_result_serial("234567")
+
+    run("--max-new-details", limit)
+    assert cache.get_detail("123457", historical=True) == detail(CURRENT)
+    assert cache.get_detail("234567", historical=True) != detail(CONTROL)
+
+    # Once the new work is done, the scheduled check can use that slot.
+    run("--max-new-details", "2")
+    assert cache.get_detail("234567", historical=True) == detail(CONTROL)
+    assert not cache.load_no_result_serials()
+
+
 @pytest.mark.parametrize("second", [response(b"", 404), "<Law>일치하는 자치법규가 없습니다.</Law>".encode()])
 def test_changed_absence_after_error_does_not_create_permanent_skip(batch, second):
     run, _, _, replies, _ = batch

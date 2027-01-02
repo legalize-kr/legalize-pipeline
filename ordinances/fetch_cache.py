@@ -436,8 +436,14 @@ def missing_detail_entries(entries: list[dict], *, retry_no_results: bool = Fals
             missing.append(entry)
         elif cached and ordinance_mst in due and _needs_text_retry(entry, cached):
             retries.append(entry)
-    # Reserve the first slot for new work even when the batch limit is one.
-    missing[1:1] = retries
+    if retries:
+        # select_batch separates pending XML retries. Keep the first new
+        # detail ahead of scheduled rechecks even after that separation.
+        position = next(
+            (i for i, row in enumerate(missing, 1) if row.get("자치법규일련번호") not in unresolved),
+            len(missing),
+        )
+        missing[position:position] = retries
     return missing
 
 
