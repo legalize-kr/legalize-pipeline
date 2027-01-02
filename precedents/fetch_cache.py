@@ -21,10 +21,11 @@ from datetime import datetime, timedelta, timezone
 
 from core.atomic_io import atomic_write_text
 from core.counter import Counter
-from core.quota_budget import ensure_headroom, record_requests, run_cache_step
+from core.inventory import InventoryChanged, check_page, retry_inventory
+from core.quota_budget import DailyQuotaExhausted, ensure_headroom, run_cache_step
 
 from . import cache
-from .api_client import NoResultError, get_precedent_detail, search_precedents
+from .api_client import NoResultError, get_precedent_detail, search_precedents, valid_cached_detail
 from .config import CONCURRENT_WORKERS, PREC_CACHE_DIR
 
 logger = logging.getLogger(__name__)
@@ -38,6 +39,7 @@ def _exit_if_errors(errors: int) -> None:
         raise SystemExit(f"precedent detail fetch failed: errors={errors}")
 
 
+@retry_inventory
 def fetch_all_ids(*, display: int = 100) -> list[str]:
     """Page through search API to collect all 판례일련번호 values."""
     all_ids: list[str] = []
@@ -48,20 +50,17 @@ def fetch_all_ids(*, display: int = 100) -> list[str]:
 
     while True:
         result = search_precedents(query="", page=page, display=display, sort="dasc")
-        record_requests(1, corpus="precedents")
         if total is None:
             total = result["totalCnt"]
             ensure_headroom(expected_requests=max(0, (total - 1) // display), corpus="precedents")
-        if (
-            not total or result["totalCnt"] != total or result["page"] != page
-            or len(result["precedents"]) != min(display, total - len(all_ids))
-        ):
-            raise RuntimeError(f"Incomplete precedent inventory on page {page}")
+        if not total:
+            raise InventoryChanged("Incomplete precedent inventory")
+        check_page(result, "precedents", page, display, total)
 
         for prec in result["precedents"]:
             prec_id = prec.get("판례일련번호", "")
             if not prec_id.isdecimal() or prec_id in seen:
-                raise RuntimeError(f"Invalid or duplicate precedent ID on page {page}")
+                raise InventoryChanged(f"Invalid or duplicate precedent ID on page {page}")
             seen.add(prec_id)
             all_ids.append(prec_id)
 
@@ -104,9 +103,16 @@ def _fetch_detail_task(
     if is_no_result and not recheck_no_result:
         counter.inc("no_result")
         return
-    if not refresh and not is_no_result and cache.get_detail(prec_id) is not None:
-        counter.inc("cached")
-        return
+    if not refresh and not is_no_result:
+        cached = cache.get_detail(prec_id)
+        if cached is not None:
+            try:
+                if valid_cached_detail(prec_id, cached):
+                    counter.inc("cached")
+                    return
+            except NoResultError:
+                pass
+            refresh = True
     try:
         counter.inc("api_requests")
         if refresh or is_no_result:
@@ -132,6 +138,8 @@ def _fetch_detail_task(
                 else:
                     no_result_ids.add(prec_id)
         counter.inc("no_result")
+    except DailyQuotaExhausted:
+        raise
     except Exception as e:
         logger.error(f"Failed prec_id {prec_id}: {e}")
         counter.inc("errors")
@@ -243,10 +251,6 @@ def main():
     if restored_ids:
         cache.clear_no_result_ids(restored_ids)
         logger.info(f"Cleared {len(restored_ids)} restored precedent IDs from negative cache")
-
-    api_requests = counter.snapshot_all().get("api_requests", 0)
-    if api_requests:
-        record_requests(api_requests, corpus="precedents")
 
     logger.info(_snapshot_line("Done"))
     _exit_if_errors(counter.snapshot()[2])

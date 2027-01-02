@@ -1,6 +1,7 @@
-"""Check repeated ordinance CDATA errors against live inventories and publication history."""
+"""Check repeated ordinance XML errors against live inventories and publication history."""
 
 import logging
+import os
 import subprocess
 from collections import defaultdict
 from collections.abc import Callable
@@ -18,14 +19,18 @@ DAY = "공포일자"
 ORG = "지자체기관명"
 
 
-def published_serials(repo: Path) -> set[str]:
+def _published_metadata(repo: Path) -> tuple[set[str], dict[str, tuple[str, int]]]:
     shallow = subprocess.check_output(["git", "rev-parse", "--is-shallow-repository"], cwd=repo, text=True)
     if shallow.strip() != "false":
         raise RuntimeError("Full published ordinance history required")
-    published, _ = committed_metadata(repo)
+    published, latest = committed_metadata(repo)
     if not published:
         raise RuntimeError("Could not read published ordinance revisions")
-    return published
+    return published, latest
+
+
+def published_serials(repo: Path) -> set[str]:
+    return _published_metadata(repo)[0]
 
 
 def _confirm_inactive(row: dict, attempt: Callable[[], None]) -> None:
@@ -38,8 +43,8 @@ def _confirm_inactive(row: dict, attempt: Callable[[], None]) -> None:
         raise RuntimeError(f"Unexpected current ordinance for {row[SERIAL]}")
     page = 1
     while True:
-        attempt()
-        result = search_ordinances(nw="2", date_range=f"{row[DAY]}~{row[DAY]}", display=500, page=page)
+        result = search_ordinances(nw="2", date_range=f"{row[DAY]}~{row[DAY]}", display=500, page=page,
+                                   on_request_attempt=attempt)
         if any(all(item.get(key) == row[key] for key in (IDENTITY, SERIAL, ORG, DAY))
                for item in result["ordinances"]):
             return
@@ -161,3 +166,53 @@ def select_batch(missing: list[dict], pending: dict[str, dict], limit: int) -> l
         return fresh[:1]
     slots = min(len(retry), max(1, limit // 2, limit - len(fresh)))
     return retry[:slots] + fresh[:limit - slots]
+
+
+def verify_pending(errors: dict[str, str], entries: list[dict], repo: Path,
+                   attempt: Callable[[], None] | None = None) -> None:
+    """Only isolate a new amendment if the provider cannot read its own XML by either key."""
+    published, latest = _published_metadata(repo)
+    protected = published | cache.load_no_result_serials() | set(deferred_revisions.load_entries())
+    rows = [r for r in entries if r.get(SERIAL) in errors]
+    if len(rows) != len(errors) or {r[SERIAL] for r in rows} != errors.keys() or protected.intersection(errors):
+        raise RuntimeError("Cannot defer protected or unlisted ordinance XML")
+    fields = (IDENTITY, SERIAL, DAY, ORG, "자치법규명", "자치법규종류", "제개정구분명", "공포번호", "시행일자")
+
+    def listing(query, nw, date_range=""):
+        result = search_ordinances(query=query, display=500, nw=nw, date_range=date_range, on_request_attempt=attempt)
+        items = result["ordinances"]
+        if not items or len(items) != result["totalCnt"]:
+            raise RuntimeError("Incomplete ordinance inventory for upstream XML check")
+        return items
+
+    for row in rows:
+        serial = row[SERIAL]
+        if (not all(row.get(k) for k in fields) or row["제개정구분명"] not in {"일부개정", "전부개정"}
+                or not serial.isdecimal() or not row[IDENTITY].isdecimal()
+                or row[IDENTITY] not in latest or cache.get_detail(serial, historical=True) is not None):
+            raise RuntimeError(f"Cannot defer ordinance XML for MST={serial}")
+        previous_date, previous = latest[row[IDENTITY]]
+        current = [r for r in listing(row["자치법규명"], "1") if r[IDENTITY] == row[IDENTITY]]
+        history = [r for r in listing(row["자치법규명"], "2") if r[IDENTITY] == row[IDENTITY]]
+        recent = sorted((r for r in history if date.fromisoformat(r[DAY]).isoformat() >= previous_date),
+                        key=lambda r: r[DAY])
+        if (len(current) != 1 or len(recent) != 2 or recent[0][SERIAL] != str(previous)
+                or date.fromisoformat(recent[0][DAY]).isoformat() != previous_date or recent[0][DAY] >= row[DAY]
+                or any(item.get(k) != row[k] for item in (current[0], recent[1]) for k in fields)):
+            raise RuntimeError(f"Cannot confirm next ordinance issuance for MST={serial}")
+        peers = listing(row[ORG], "1", f"{row[DAY]}~{row[DAY]}")
+        control = next((r for r in peers if r[IDENTITY] != row[IDENTITY] and r[SERIAL] not in errors
+                        and r["제개정구분명"] != "폐지" and all(r[k] == row[k] for k in (ORG, DAY, "자치법규종류"))), None)
+        if not control or recent[0]["제개정구분명"] == "폐지":
+            raise RuntimeError(f"Missing independent ordinance control for MST={serial}")
+        for item in (recent[0], control):
+            raw = live_detail(item[IDENTITY], mst=item[SERIAL], on_request_attempt=attempt)
+            validate_recovery(item, raw, strict=True)
+        message = (f"Pending ordinance ID={row[IDENTITY]} MST={serial} upstream XML EOF "
+                   f"sha256={errors[serial]} previous={previous} control={control[SERIAL]}. "
+                   "Not cached or published. Will retry on the next run.")
+        logger.warning("%s", message)
+        if summary_path := os.environ.get("GITHUB_STEP_SUMMARY"):
+            print(f"::warning title=Pending ordinance XML::{message}")
+            with Path(summary_path).open("a", encoding="utf-8") as summary:
+                summary.write(f"\n{message}\n")

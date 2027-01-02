@@ -216,8 +216,8 @@ def test_malformed_cached_detail_is_not_replaced_by_a_different_rule(server):
     bad = b"<AdmRulService>"
     cache.put_detail("2", bad)
     replies["2"] = [detail("2", live="Y").replace(b">72<", b">73<")]
-    counts = fetch_cache.fetch_details([row("2", "현행")], workers=1, refresh_current=True)
-    assert counts.snapshot()[2] == 1
+    with pytest.raises(api_client.SourceChanged, match="identity mismatch"):
+        fetch_cache.fetch_details([row("2", "현행")], workers=1, refresh_current=True)
     assert cache.get_detail("2") == bad and not checkpoint.get_processed_serials()
 
 
@@ -316,15 +316,17 @@ def test_only_full_history_can_defer_and_recovered_response_is_retried(server, t
 
 @pytest.mark.parametrize("returned_id", [b"99", b""])
 def test_wrong_identity_cannot_resolve_pending_history(server, tmp_path, returned_id):
-    replies, _, history, *_ = server
+    replies, calls, history, *_ = server
     # An earlier revision of an already selected rule bypasses current-body checks.
     history[0]["행정규칙ID"] = "72"
     fetch_cache.refresh(published_repo=tmp_path, workers=1, skip_quota_check=True)
     previous = snapshot.load_current_snapshot()
     assert previous["unresolved_history"][0]["id"] == "72"
     replies["1"] = [detail("1").replace(b"71", returned_id)]
-    with pytest.raises(SystemExit):
+    calls_before = calls["1"]
+    with pytest.raises(api_client.SourceChanged, match="identity mismatch"):
         fetch_cache.refresh(published_repo=tmp_path, workers=1, skip_quota_check=True)
+    assert calls["1"] - calls_before == 2
     assert cache.get_detail("1") is None
     assert "1" not in checkpoint.get_processed_serials()
     assert snapshot.load_current_snapshot() == previous
@@ -359,6 +361,7 @@ def test_protected_or_uncorroborated_history_stops_refresh(server, tmp_path, cas
     path.write_bytes(before)
     if case == "current":
         current.append(row("1", "현행"))
+        replies["71"] = [NO_RESULT]
     if case == "published":
         published.add("1")
     if case in {"control", "wrong_control_id"}:
@@ -1069,3 +1072,103 @@ def test_daily_import_commits_a_confirmed_successor_once(server, tmp_path, monke
     assert update._committed_serials(repo) == {"2", "3"}
     snapshot.require_current_snapshot(repo, snapshot.load_current_snapshot())
     assert update.run(repo=repo, workers=1, commit=True)["committed"] == 0
+
+
+@pytest.mark.parametrize("failure", [b"<AdmRulService>", PAGE, (404, b"")], ids=["xml", "parser-page", "404"])
+def test_duplicate_across_lists_uses_verified_current_lookup(server, failure):
+    replies, calls, *_ = server
+    replies["2"] = [failure]
+    replies["72"] = [detail("2", live="Y")]
+    counts = fetch_cache.fetch_details([row("2"), row("2", "현행")], workers=1, refresh_current=True)
+    assert counts.snapshot() == (0, 1, 0)
+    assert calls == {"2": 2, "72": 1}
+    assert cache.get_detail("2") == replies["72"][0]
+
+
+@pytest.mark.parametrize("failure", [PAGE, (404, b"")], ids=["parser-page", "404"])
+@pytest.mark.parametrize("alternate", [NO_RESULT, detail("3", live="Y").replace(b">73<", b">72<"),
+                                      detail("2", live="Y").replace("국무총리".encode(), "법무부".encode())],
+                         ids=["missing", "other-serial", "other-agency"])
+def test_detail_errors_cannot_promote_a_different_or_missing_issuance(server, failure, alternate):
+    replies, calls, *_ = server
+    previous = detail("2")
+    cache.put_detail("2", previous)
+    replies["2"] = [failure]
+    replies["72"] = [alternate]
+    with pytest.raises((api_client.UpstreamXMLFailure, requests.HTTPError)):
+        api_client.get_admrule_detail("2", refresh=True, listing=row("2", "현행"))
+    assert calls == {"2": 2, "72": 1}
+    assert cache.get_detail("2") == previous
+
+
+@pytest.mark.parametrize("direct", [True, False])
+def test_current_identity_mismatch_in_a_warm_cache_is_revalidated(server, direct):
+    replies, calls, *_ = server
+    wrong = detail("2", live="Y").replace(b">72<", b">77<")
+    cache.put_detail("2", wrong)
+    if direct:
+        api_client.get_admrule_detail("2", listing=row("2", "현행"))
+    else:
+        fetch_cache.fetch_details([row("2", "현행")], workers=1, refresh_current=True)
+    assert calls == {"2": 1} and cache.get_detail("2") == replies["2"][0]
+    saved = cache.CACHE_DIR / "superseded" / "2" / (hashlib.sha256(wrong).hexdigest() + ".xml")
+    assert saved.read_bytes() == wrong
+
+
+def test_concurrent_missing_current_serials_are_retried_together(server, tmp_path):
+    replies, calls, history, current, published = server
+    published.add("3")
+    history[:] = current[:] = [row(i, "현행") for i in sorted(published)]
+    for i in published:
+        cache.put_detail(i, detail(i, live="Y"))
+        replies[i] = replies["7" + i] = [NO_RESULT]
+    with pytest.raises(api_client.NoResultError) as exc:
+        fetch_cache.refresh(published_repo=tmp_path, workers=2, skip_quota_check=True, verify_current=True)
+    assert exc.value.serials == published
+    assert calls == {"2": 6, "3": 6, "72": 3, "73": 3}
+    assert not snapshot.load_current_snapshot()
+
+
+def test_refresh_restarts_on_transient_identity_change_in_detail_worker(server, tmp_path):
+    replies, calls, history, current, _ = server
+    history[:] = current
+    original = detail("2", live="Y")
+    replies["2"] = [original.replace(b">72<", b">77<"), original]
+    fetch_cache.refresh(published_repo=tmp_path, workers=1, skip_quota_check=True)
+    # First conflict, fresh collection, then the selected body recheck.
+    assert calls == {"2": 3}
+    assert cache.get_detail("2") == original
+    assert snapshot.load_current_snapshot()["rules"] == {"72": "2"}
+
+
+def test_daily_update_enforces_the_http_guard_in_worker_threads(server, tmp_path, monkeypatch):
+    _, calls, *_ = server
+    monkeypatch.setattr(update, "fetch_all_current", lambda **kw: [row("2")])
+
+    def deny(**kwargs):
+        raise fetch_cache.DailyQuotaExhausted("too many", "2027-01-02")
+
+    monkeypatch.setattr(fetch_cache, "ensure_headroom", deny)
+    with pytest.raises(fetch_cache.DailyQuotaExhausted):
+        update.run(repo=tmp_path, limit=1)
+    assert not calls
+    assert api_client.request_guard.get() is None
+
+
+@pytest.mark.parametrize("failure", [requests.ReadTimeout(), requests.ConnectionError(), (502, b"")])
+def test_current_rule_transport_error_can_recover_by_verified_lid(server, failure):
+    replies, calls, *_ = server
+    replies["2"] = [failure]
+    replies["72"] = [detail("2", live="Y")]
+    assert api_client.get_admrule_detail("2", listing=row("2", "현행")) == replies["72"][0]
+    assert calls == {"2": 2, "72": 1}
+
+
+def test_interrupted_attempts_cannot_replace_either_of_two_required_responses(server, monkeypatch):
+    replies, calls, *_ = server
+    monkeypatch.setattr(api_client, "MAX_RETRIES", 3)
+    replies["1"] = [requests.ReadTimeout(), PAGE, requests.ConnectionError(), PAGE]
+    with pytest.raises(api_client.UpstreamXMLFailure):
+        api_client.get_admrule_detail("1")
+    assert calls == {"1": 4}
+    assert cache.get_detail("1") is None

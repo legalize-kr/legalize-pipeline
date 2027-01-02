@@ -17,6 +17,8 @@ from core.config import (  # noqa: F401 — re-exported
 # Laws-specific paths
 LAW_REPO = LEGALIZE_KR_REPO
 KR_DIR = LAW_REPO / "kr"
+# The daily law workflow was introduced in 6f4bea6.
+DAILY_START = "20260401"
 
 # Suffixes that indicate a child law (order matters: longest first)
 CHILD_SUFFIXES = [

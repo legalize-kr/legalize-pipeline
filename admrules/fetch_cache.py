@@ -144,12 +144,9 @@ def _fetch_detail_task(serial_no: str, counter: Counter, refresh_current: bool =
     cached = cache.get_detail(serial_no)
     refresh = force_refresh and cached is not None
     if cached is not None and not refresh:
-        if refresh_current:
-            root = _cached_detail_root(serial_no, cached)
-            refresh = root is None or root.findtext(".//현행여부", "").strip().upper() == "N"
-        elif listing and listing.get("현행연혁구분") == "연혁" and listing.get("행정규칙ID"):
-            root = _cached_detail_root(serial_no, cached)
-            refresh = root is None or root.findtext(".//행정규칙ID") != listing["행정규칙ID"]
+        if refresh_current or listing and listing.get("행정규칙ID"):
+            root = _cached_detail_root(serial_no, cached, listing)
+            refresh = root is None or (refresh_current and root.findtext(".//현행여부", "").strip().upper() == "N")
         if not refresh:
             counter.inc("cached")
             return
@@ -164,6 +161,8 @@ def _fetch_detail_task(serial_no: str, counter: Counter, refresh_current: bool =
     except NoResultError:
         counter.inc("errors")
         return serial_no
+    except SourceChanged:
+        raise
     except UpstreamXMLFailure:
         if cached is None:
             raise
@@ -180,8 +179,8 @@ def fetch_details(entries: list[dict], workers: int = CONCURRENT_WORKERS, limit:
     rows = {}
     for entry in entries:
         serial = str(entry.get("행정규칙일련번호", ""))
-        if serial:
-            rows.setdefault(serial, entry)
+        if serial and (serial not in rows or entry.get("현행연혁구분") == "현행"):
+            rows[serial] = entry
     serials = list(rows)[:limit]
     current_serials = {entry.get("행정규칙일련번호") for entry in entries if entry.get("현행연혁구분") == "현행"}
     # Future and backfilled issues may have corrected attachments before their
@@ -202,6 +201,11 @@ def fetch_details(entries: list[dict], workers: int = CONCURRENT_WORKERS, limit:
                     counter.inc("errors")
                 else:
                     source_errors[exc.serial] = exc.sha256
+            except SourceChanged as exc:
+                if refresh_current:
+                    raise
+                logger.error("%s", exc)
+                counter.inc("errors")
     if missing and len(missing) == counter.snapshot_all()["errors"]:
         raise NoResultError(f"Missing live details for {len(missing)} listed revisions: {sorted(missing)[:10]}", missing)
     return counter
@@ -267,7 +271,7 @@ def main() -> None:
     refresh(**vars(args))
 
 
-def _guard_requests(operation):
+def guard_requests(operation):
     @wraps(operation)
     def run(**kwargs):
         token = request_guard.set(None if kwargs.get("skip_quota_check") else ensure_headroom)
@@ -278,7 +282,7 @@ def _guard_requests(operation):
     return run
 
 
-@_guard_requests
+@guard_requests
 @retry_source_change
 def refresh(*, published_repo: Path | None = None, workers: int = CONCURRENT_WORKERS,
             knd: list[str] | None = None, org: str = "", limit: int | None = None,

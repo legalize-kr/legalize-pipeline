@@ -11,8 +11,8 @@ import requests
 
 from core.counter import Counter
 from core.github_actions import report_revision_coverage, report_unresolved_history
-from core.inventory import scheduled_rechecks
-from core.quota_budget import ensure_headroom, record_requests, run_cache_step
+from core.inventory import InventoryChanged, check_page, retry_inventory, scheduled_rechecks
+from core.quota_budget import DailyQuotaExhausted, ensure_headroom, record_requests, run_cache_step
 
 from . import (
     cache,
@@ -23,6 +23,7 @@ from . import (
 )
 from .api_client import (
     NoResultError,
+    PendingXML,
     UpstreamXMLFailure,
     get_ordinance_detail,
     search_ordinances,
@@ -36,13 +37,16 @@ logger = logging.getLogger(__name__)
 class _QuotaBatch:
     """Persist actual detail request attempts in bounded, interruption-safe batches."""
 
-    def __init__(self, flush_every: int = 100):
+    def __init__(self, flush_every: int = 100, *, check_quota: bool = True):
+        self._check_quota = check_quota
         self._flush_every = flush_every
         self._pending = 0
         self._lock = threading.Lock()
 
     def record_attempt(self) -> None:
         with self._lock:
+            if self._check_quota:
+                ensure_headroom(expected_requests=self._pending + 1, corpus="ordinances")
             self._pending += 1
             if self._pending >= self._flush_every:
                 record_requests(self._pending, corpus="ordinances")
@@ -75,6 +79,17 @@ def _within_date_range(entry: dict, field: str, date_range: str) -> bool:
     return bool(value) and start <= value <= end
 
 
+def record_issuance(listed: dict, row: dict) -> None:
+    """The same revision may occur more than once, even within one search page."""
+    serial = row["자치법규일련번호"]
+    previous = listed.setdefault(serial, row)
+    if previous != row:
+        fields = (previous.keys() | row.keys()) - {"참조데이터구분"}
+        if any(previous.get(key) != row.get(key) for key in fields):
+            raise InventoryChanged(f"Conflicting ordinance inventory rows for MST={serial}")
+
+
+@retry_inventory
 def fetch_all_current(
     ordinance_types: list[str] | None = None,
     *,
@@ -96,6 +111,7 @@ def fetch_all_current(
     fallback policy.
     """
     entries: list[dict] = []
+    listed = {}
     wanted = set(ordinance_types or API_TYPES)
 
     def fetch_page(page: int) -> dict:
@@ -106,14 +122,14 @@ def fetch_all_current(
             sborg=sborg,
             date_range=date_range,
             nw="2" if history else "1",
+            check_quota=check_quota,
         )
 
     def append_page(result: dict, page: int) -> None:
-        if require_complete and (
-            not total or result["totalCnt"] != total or result["page"] != page
-            or len(result["ordinances"]) != min(display, total - (page - 1) * display)
-        ):
-            raise RuntimeError(f"Incomplete ordinance inventory on page {page}")
+        if require_complete:
+            if not total:
+                raise InventoryChanged("Incomplete ordinance inventory")
+            check_page(result, "ordinances", page, display, total)
         for entry in result["ordinances"]:
             if require_complete and (
                 not entry.get("자치법규ID", "").isdecimal()
@@ -122,7 +138,9 @@ def fetch_all_current(
                 or "제개정구분명" not in entry
                 or entry.get("자치법규종류") not in API_TYPES
             ):
-                raise RuntimeError(f"Invalid ordinance inventory row on page {page}")
+                raise InventoryChanged(f"Invalid ordinance inventory row on page {page}")
+            if require_complete:
+                record_issuance(listed, entry)
             if entry.get("자치법규종류", "") in wanted and _within_date_range(entry, "공포일자", date_range):
                 entries.append(entry)
         logger.info(
@@ -136,7 +154,6 @@ def fetch_all_current(
         )
 
     first = fetch_page(1)
-    record_requests(1, corpus="ordinances")
     total = first["totalCnt"]
     append_page(first, 1)
     if max_entries is not None and len(entries) >= max_entries:
@@ -154,12 +171,10 @@ def fetch_all_current(
         with ThreadPoolExecutor(max_workers=list_workers) as pool:
             for page, result in zip(pages, pool.map(fetch_page, pages), strict=True):
                 append_page(result, page)
-        record_requests(total_pages - 1, corpus="ordinances")
         return entries
 
     for page in range(2, total_pages + 1):
         result = fetch_page(page)
-        record_requests(1, corpus="ordinances")
         append_page(result, page)
         if max_entries is not None and len(entries) >= max_entries:
             return entries[:max_entries]
@@ -195,7 +210,6 @@ def fetch_history_for_entries(
         page = 1
         while True:
             result = search_ordinances(query=search_query, page=page, display=display, nw="2")
-            record_requests(1, corpus="ordinances")
             for candidate in result["ordinances"]:
                 serial = str(candidate.get("자치법규일련번호", ""))
                 if (
@@ -228,7 +242,8 @@ def _fetch_detail_task(
     refresh_cached: bool = False,
     retry_entry: dict | None = None,
     known_missing: bool = False,
-) -> str | None:
+) -> bool | None:
+    """Return True for a usable detail, False for a failure, None for a known gap."""
     ordinance_id = str(entry["자치법규ID"])
     ordinance_mst = str(entry.get("자치법규일련번호", ""))
     cache_key = str(ordinance_mst or ordinance_id)
@@ -240,7 +255,7 @@ def _fetch_detail_task(
             retry_text = _needs_text_retry(entry, cached)
             if not retry_text:
                 counter.inc("cached")
-                return ordinance_mst
+                return True
         refresh = True
     try:
         raw = get_ordinance_detail(
@@ -260,7 +275,7 @@ def _fetch_detail_task(
             counter.inc("recovered_text")
         checkpoint.mark_detail_processed(cache_key)
         counter.inc("fetched")
-        return ordinance_mst
+        return True
     except NoResultError:
         if ordinance_mst and not refresh and not retry_entry:
             if not known_missing:
@@ -268,10 +283,13 @@ def _fetch_detail_task(
             counter.inc("no_result")
             return
         logger.exception("No ordinance detail ID=%s", ordinance_id)
-        append_failure({"자치법규ID": ordinance_id, "자치법규일련번호": "", "reason": "detail_fetch_failed"})
+        append_failure({"자치법규ID": ordinance_id, "자치법규일련번호": ordinance_mst, "reason": "detail_fetch_failed"})
         counter.inc("errors")
+        return False
+    except DailyQuotaExhausted:
+        raise
     except Exception as exc:
-        if isinstance(exc, UpstreamXMLFailure) and not refresh:
+        if isinstance(exc, (UpstreamXMLFailure, PendingXML)) and not refresh:
             raise
         if (
             isinstance(exc, requests.HTTPError)
@@ -299,6 +317,7 @@ def _fetch_detail_task(
         logger.exception("Failed ordinance detail ID=%s MST=%s", ordinance_id, ordinance_mst)
         append_failure({"자치법규ID": ordinance_id, "자치법규일련번호": ordinance_mst, "reason": "detail_fetch_failed"})
         counter.inc("errors")
+        return False
 
 
 def fetch_details(
@@ -308,6 +327,10 @@ def fetch_details(
     *,
     refresh_cached: bool = False,
     source_failures: dict[str, str] | None = None,
+    pending_xml: dict[str, str] | None = None,
+    failed_entries: list[dict] | None = None,
+    recovery: bool = False,
+    check_quota: bool = True,
 ) -> Counter:
     ids = []
     seen = set()
@@ -323,13 +346,13 @@ def fetch_details(
         ids = ids[:limit]
 
     counter = Counter()
-    quota = _QuotaBatch()
+    quota = _QuotaBatch(check_quota=check_quota)
     known_missing = cache.load_no_result_serials()
     restored = set()
     completed = 0
     pool = ThreadPoolExecutor(max_workers=workers)
     source = iter(ids)
-    pending = set()
+    pending = {}
 
     def submit_next() -> bool:
         try:
@@ -337,9 +360,10 @@ def fetch_details(
         except StopIteration:
             return False
         serial = entry.get("자치법규일련번호")
-        retry_entry = entry if serial in unresolved else None
-        pending.add(pool.submit(_fetch_detail_task, entry, counter, quota, refresh_cached,
-                                retry_entry, serial in known_missing))
+        retry_entry = entry if recovery or serial in unresolved else None
+        future = pool.submit(_fetch_detail_task, entry, counter, quota, refresh_cached,
+                             retry_entry, serial in known_missing)
+        pending[future] = entry
         return True
 
     for _ in range(min(workers, len(ids))):
@@ -348,17 +372,21 @@ def fetch_details(
         while pending:
             done, _ = wait(pending, return_when=FIRST_COMPLETED)
             for future in done:
-                pending.remove(future)
+                entry = pending.pop(future)
                 try:
-                    serial = future.result()
-                    if serial in known_missing:
+                    success = future.result()
+                    serial = entry.get("자치법규일련번호")
+                    if success and serial in known_missing:
                         restored.add(serial)
-                except UpstreamXMLFailure as exc:
-                    if source_failures is None:
+                    elif success is False and failed_entries is not None:
+                        failed_entries.append(entry)
+                except (UpstreamXMLFailure, PendingXML) as exc:
+                    failures = pending_xml if isinstance(exc, PendingXML) else source_failures
+                    if failures is None:
                         logger.error("%s", exc)
                         counter.inc("errors")
                     else:
-                        source_failures[exc.serial] = exc.sha256
+                        failures[exc.serial] = exc.sha256
                 completed += 1
                 if completed % 500 == 0:
                     logger.info("ordinance detail progress: completed=%s/%s stats=%s", completed, len(ids), counter.snapshot_all())
@@ -426,7 +454,8 @@ def main() -> None:
     args = parser.parse_args()
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    full_history = args.history and args.limit is None and not (args.skip_list or args.org or args.sborg or args.types)
+    full = args.limit is None and not (args.skip_list or args.org or args.sborg or args.types)
+    full_history = args.history and full
     if not args.skip_quota_check:
         ensure_headroom(expected_requests=0 if args.history and args.skip_list else 1, corpus="ordinances")
     if args.history and args.skip_list:
@@ -444,7 +473,7 @@ def main() -> None:
             history=args.history,
             list_workers=args.workers,
             check_quota=not args.skip_quota_check,
-            **({"require_complete": True} if full_history else {}),
+            **({"require_complete": True} if args.limit is None and not (args.types or args.org or args.sborg) else {}),
         )
         if full_history:
             cache.put_history_entries(entries)
@@ -470,31 +499,39 @@ def main() -> None:
         len(fetch_entries),
     )
     source_failures = {}
-    counter = fetch_details(fetch_entries, workers=args.workers, limit=args.limit,
-                            **({"source_failures": source_failures} if full_history else {}))
+    pending_xml = {}
+    options = {"workers": args.workers, "limit": args.limit, "check_quota": not args.skip_quota_check}
+    if full:
+        options["pending_xml"] = pending_xml
+    if full_history:
+        options["source_failures"] = source_failures
+    recovery_entries = []
+    counter = fetch_details(fetch_entries, failed_entries=recovery_entries, **options)
     cached, fetched, errors = counter.snapshot()
     known = counter.snapshot_all().get("known_failures", 0)
     no_result = counter.snapshot_all().get("no_result", 0)
     recovered_text = counter.snapshot_all().get("recovered_text", 0)
-    if errors:
-        recovery_entries = [e for e in missing_detail_entries(fetch_entries)
-                            if e.get("자치법규일련번호") not in source_failures]
-        if recovery_entries:
-            logger.warning(
-                "retrying ordinance detail recovery pass: unresolved=%s",
-                len(recovery_entries),
-            )
-            if not args.skip_quota_check:
-                ensure_headroom(expected_requests=len(recovery_entries), corpus="ordinances")
-            recovery = fetch_details(recovery_entries, workers=args.workers, limit=args.limit)
-            recovery_stats = recovery.snapshot_all()
-            logger.info("ordinance detail recovery done: %s", recovery_stats)
-            cached += recovery_stats["cached"]
-            fetched += recovery_stats["fetched"]
-            errors = recovery_stats["errors"]
-            known += recovery_stats.get("known_failures", 0)
-            no_result += recovery_stats.get("no_result", 0)
-            recovered_text += recovery_stats.get("recovered_text", 0)
+    if recovery_entries:
+        # Retry exactly the failed rows, including scheduled rechecks. After a
+        # conflicting response only a validated detail can resolve that failure.
+        logger.warning("retrying ordinance detail recovery pass: unresolved=%s", len(recovery_entries))
+        if not args.skip_quota_check:
+            ensure_headroom(expected_requests=len(recovery_entries), corpus="ordinances")
+        recovery = fetch_details(recovery_entries, workers=args.workers, recovery=True,
+                                 limit=args.limit, check_quota=not args.skip_quota_check)
+        recovery_stats = recovery.snapshot_all()
+        logger.info("ordinance detail recovery done: %s", recovery_stats)
+        cached += recovery_stats["cached"]
+        fetched += recovery_stats["fetched"]
+        errors -= recovery_stats["cached"] + recovery_stats["fetched"]
+        recovered_text += recovery_stats.get("recovered_text", 0)
+    if not errors and pending_xml:
+        quota = _QuotaBatch(check_quota=not args.skip_quota_check)
+        try:
+            source_errors.verify_pending(pending_xml, entries, args.published_repo, quota.record_attempt)
+        finally:
+            quota.flush()
+        checkpoint.clear_processed(set(pending_xml))
     if not errors and full_history and (source_failures or had_unresolved):
         if source_failures:
             if not args.skip_quota_check:
@@ -503,7 +540,7 @@ def main() -> None:
                                         check_quota=not args.skip_quota_check, require_complete=True)
             if not args.skip_quota_check:
                 ensure_headroom(expected_requests=4 * len(source_failures), corpus="ordinances")
-            quota = _QuotaBatch()
+            quota = _QuotaBatch(check_quota=not args.skip_quota_check)
             try:
                 verified = source_errors.verify(source_failures, entries, current, args.published_repo, quota.record_attempt)
             finally:

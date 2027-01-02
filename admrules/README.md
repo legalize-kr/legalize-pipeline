@@ -16,7 +16,8 @@ Scope:
 
 The default fetch omits `knd` and collects all rule types with `nw=2`.
 An explicit `--knd` restricts a probe to the requested types.
-The collector rejects incomplete pages, duplicate serials within a query, and changing totals.
+The collector discards an incomplete scan and restarts from page one on short pages,
+duplicate serials within a query or changing totals. Repeated inconsistencies stop the run.
 If a search page contains malformed XML, the collector requests that page once more.
 The service sometimes echoes single quotation marks as `&lsquo;` and `&rsquo;`.
 Only the exact `키워드` echo of the supplied query can use this spelling.
@@ -38,7 +39,8 @@ text before caching this response. Mixed text or NULs elsewhere fail parsing.
 The `recovered` counter is a subset of `fetched`.
 
 Two identical HTTP 200 XHTML responses containing the service's XML parsing
-error on the first two attempts can identify an upstream failure. A full
+error on the first two received responses can identify an upstream failure.
+Failed transfers without a response count against quota but cannot confirm an error. A full
 refresh with `--published-repo` can record this under `unresolved_history`
 only for an uncached, unpublished history row absent from the current list
 and previous selection. Another live detail from the same agency and issue
@@ -70,10 +72,13 @@ to repair locally. This differs from NUL bytes inside an otherwise available ann
 When XML parsing fails, the collector logs the lookup identifier or page, parser position if available,
 byte count, SHA-256, apparent response format and error code. It omits the response text and search term.
 It retries the same detail once. If both responses are malformed for a listed current revision,
-it can use the rule ID lookup below. A historical revision or an unconfirmed alternative still fails.
+it can use the rule ID lookup below. The same cross-check applies after transport retries,
+HTTP 404 or selected server errors and a repeated upstream XML error page. Authentication
+failures and rate limits do not trigger an alternate lookup. A historical revision cannot
+use a current ID lookup to supply its text.
 A subsequent no-match or upstream error page cannot confirm withdrawal.
 
-If a cached detail fails parsing, has the wrong root element or belongs to another serial, the collector requests it again.
+If a cached detail fails parsing, has the wrong root element or belongs to another serial or listed rule ID, the collector requests it again.
 It preserves the invalid bytes under `admrule/superseded/{serial}/` before storing the verified response.
 A different rule identity or loss of a previously available current body blocks replacement.
 

@@ -9,13 +9,13 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from core.github_actions import report_rebuild_review, report_revision_coverage
-from core.inventory import initial_history_only
+from core.inventory import initial_history_only, retry_inventory
 from core.quota_budget import ensure_headroom
 
-from . import cache, deferred_revisions, source_audit
+from . import cache, deferred_revisions, source_audit, source_errors
 from .config import CONCURRENT_WORKERS, ORDINANCE_REPO, STORAGE_TYPES
 from .converter import parse_ordinance_xml
-from .fetch_cache import fetch_all_current, fetch_details, fetch_history_for_entries
+from .fetch_cache import fetch_all_current, fetch_details, fetch_history_for_entries, record_issuance
 from .git_engine import committed_metadata as _committed_metadata
 from .import_ordinances import _frontmatter_from_markdown, import_from_cache, revision_key
 
@@ -92,28 +92,27 @@ def _report_text_recoveries(recovered: dict[str, tuple[str, int, int]]) -> None:
             summary.write("\n")
 
 
-def _daily_inventory(
-    workers: int, date_range: str, committed: set[str], latest: dict[str, tuple[str, int]],
-    published: dict[str, tuple[str, str]], repo: Path, *, check_source: bool = False,
-) -> tuple[dict[str, dict], set[str], dict[str, int]]:
+@retry_inventory
+def _read_inventory(workers: int) -> tuple[list[dict], dict[str, dict]]:
     # A repeal, a future version or an omnibus amendment may have no current row.
     options = dict(display=500, list_workers=workers, check_quota=True, require_complete=True)
     ensure_headroom(expected_requests=1, corpus="ordinances")
     current = fetch_all_current(None, history=False, **options)
-    current_ids = {row[IDENTITY] for row in current}
     ensure_headroom(expected_requests=1, corpus="ordinances")
     history = fetch_all_current(None, history=True, **options)
     listed = {}
     for rows in (history, current):
         for row in rows:
-            serial = row[SERIAL]
-            previous = listed.setdefault(serial, row)
-            if previous != row:
-                # The source can switch this flag between the two list requests.
-                fields = (previous.keys() | row.keys()) - {"참조데이터구분"}
-                if any(previous.get(key) != row.get(key) for key in fields):
-                    raise RuntimeError(f"Conflicting ordinance inventory rows for MST={serial}")
+            record_issuance(listed, row)
+    return current, listed
 
+
+def _daily_inventory(
+    workers: int, date_range: str, committed: set[str], latest: dict[str, tuple[str, int]],
+    published: dict[str, tuple[str, str]], repo: Path, *, check_source: bool = False,
+) -> tuple[dict[str, dict], set[str], dict[str, int]]:
+    current, listed = _read_inventory(workers)
+    current_ids = {row[IDENTITY] for row in current}
     recent = {s for s, row in listed.items() if _within_date_range(row, date_range)}
     daily_ids = {row[IDENTITY] for s, row in listed.items() if s in recent or row["공포일자"] >= DAILY_START}
     new_ids = (current_ids | daily_ids) - latest.keys()
@@ -273,9 +272,14 @@ def run(
                 selected.setdefault(serial, row)
         required = set(selected)
     import_serials = list(selected)
-    fetch_counter = fetch_details(list(selected.values()), workers=workers, refresh_cached=commit)
+    pending_xml = {}
+    fetch_counter = fetch_details(list(selected.values()), workers=workers, refresh_cached=commit,
+                                  **({"pending_xml": pending_xml} if daily else {}))
     cached, fetched, fetch_errors = fetch_counter.snapshot()
     deferred = _deferred_serials(import_serials) if commit and not fetch_errors else set()
+    if pending_xml and not fetch_errors:
+        source_errors.verify_pending(pending_xml, list(selected.values()), repo)
+        deferred.update(pending_xml)
     import_stats = import_from_cache(
         repo,
         limit=None,

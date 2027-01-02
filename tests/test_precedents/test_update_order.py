@@ -288,7 +288,6 @@ def test_daily_rechecks_a_rotating_slice_of_older_no_matches(tmp_path, monkeypat
     monkeypatch.setattr(update_mod.cache, "load_no_result_ids", lambda: set(ids))
     monkeypatch.setattr(update_mod, "fetch_all_ids", lambda **kwargs: ids)
     monkeypatch.setattr(update_mod, "_collect_recent_ids", lambda days: [])
-    monkeypatch.setattr(update_mod, "record_requests", lambda *args, **kwargs: None)
     monkeypatch.setattr(update_mod, "commit_precedent", lambda *args, **kwargs: "published")
 
     def detail(serial, *, refresh):
@@ -315,7 +314,6 @@ def test_daily_recovers_legacy_no_match_xml_during_rotation(tmp_path, monkeypatc
     update_mod.cache.put_detail(serial, "<Law>일치하는 판례가 없습니다.</Law>".encode())
     monkeypatch.setattr(update_mod, "_collect_recent_ids", lambda days: [])
     monkeypatch.setattr(update_mod, "fetch_all_ids", lambda **kwargs: [serial])
-    monkeypatch.setattr(update_mod, "record_requests", lambda *args, **kwargs: None)
     monkeypatch.setattr(update_mod, "commit_precedent", lambda *args, **kwargs: "published")
     monkeypatch.setattr(api_client, "_request", lambda url, params: SimpleNamespace(content=_valid_prec_xml(params["ID"])))
     stats = update_mod.run(output_dir=tmp_path, check_full_list=True, refresh_recent=True)
@@ -334,7 +332,6 @@ def test_recheck_published_negative_cache_without_republishing_history(tmp_path,
     monkeypatch.setattr(update_mod, "_collect_recent_ids", lambda days: [])
     monkeypatch.setattr(update_mod, "fetch_all_ids", lambda **kwargs: ["101", "102"])
     monkeypatch.setattr(update_mod, "scheduled_rechecks", lambda ids: set())
-    monkeypatch.setattr(update_mod, "record_requests", lambda *a, **kw: None)
     monkeypatch.setattr(update_mod, "commit_precedent", lambda *a, **kw: pytest.fail("unexpected publish"))
     published = tmp_path / "published.md"
     published.write_text("---\n판례일련번호: '101'\n---\n정정된 본문")
@@ -382,7 +379,6 @@ def test_manual_retry_bypasses_old_no_matches_without_widening_the_window(tmp_pa
     calls = []
     budgets = []
     monkeypatch.setattr(update_mod, "ensure_headroom", lambda **kw: budgets.append(kw["expected_requests"]))
-    monkeypatch.setattr(update_mod, "record_requests", lambda *a, **kw: None)
 
     def request(url, params):
         calls.append(params["ID"])
@@ -408,7 +404,6 @@ def test_explicit_retry_cannot_succeed_on_another_no_match(tmp_path, monkeypatch
     monkeypatch.setattr(update_mod.cache, "PREC_CACHE_DIR", tmp_path / "cache")
     monkeypatch.setattr(update_mod, "_collect_recent_ids", lambda days: [])
     monkeypatch.setattr(update_mod, "fetch_all_ids", lambda **kwargs: ["101"])
-    monkeypatch.setattr(update_mod, "record_requests", lambda *a, **kw: None)
     update_mod.cache.add_no_result_id("101")
 
     def unavailable(serial, *, refresh):
@@ -444,6 +439,10 @@ def test_explicit_retry_rejects_invalid_input(monkeypatch, ids):
 
 @pytest.mark.parametrize("response", ["uncommitted", "wrong_serial"])
 def test_daily_cli_rejects_a_listed_decision_missing_from_head(tmp_path, monkeypatch, response):
+    from types import SimpleNamespace
+
+    from precedents import api_client
+
     subprocess.run(["git", "init", "-q", "-b", "main", str(tmp_path)], check=True)
     subprocess.run(["git", "-C", str(tmp_path), "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
                     "commit", "-q", "--allow-empty", "-m", "initial"], check=True)
@@ -451,11 +450,20 @@ def test_daily_cli_rejects_a_listed_decision_missing_from_head(tmp_path, monkeyp
     monkeypatch.setattr(update_mod, "_collect_recent_ids", lambda days: [])
     monkeypatch.setattr(update_mod.cache, "PREC_CACHE_DIR", tmp_path / "cache")
     update_mod.cache.put_detail("101", _valid_prec_xml("102" if response == "wrong_serial" else "101"))
+    calls = []
+
+    def request(url, params):
+        calls.append(params["ID"])
+        return SimpleNamespace(content="<Law>일치하는 판례가 없습니다.</Law>".encode())
+
+    monkeypatch.setattr(api_client, "_request", request)
     monkeypatch.setattr(update_mod, "commit_precedent", lambda *a, **kw: None)
     monkeypatch.setattr(sys, "argv", ["precedents.update", "--output-dir", str(tmp_path), "--check-full-list"])
     with pytest.raises(SystemExit, match="missing=1"):
         update_mod.main()
     assert bool(list(tmp_path.rglob("*.md"))) == (response == "uncommitted")
+    assert calls == (["101"] if response == "wrong_serial" else [])
+    assert not update_mod.cache.load_no_result_ids()
 
 
 @pytest.mark.parametrize("date_line", ["선고일자: 2024-01-01", "선고일자: '2024-01-01'"])
@@ -567,7 +575,6 @@ def test_refresh_all_refreshes_published_without_polling_legacy_no_match(tmp_pat
     monkeypatch.setattr(update_mod, "scheduled_rechecks", lambda ids: set())
     budgets = []
     monkeypatch.setattr(update_mod, "ensure_headroom", lambda **kw: budgets.append(kw["expected_requests"]))
-    monkeypatch.setattr(update_mod, "record_requests", lambda *a, **kw: None)
 
     old_xml = _valid_prec_xml("101")
     new_xml = old_xml.replace("본문".encode(), "정정본문".encode())
@@ -619,7 +626,6 @@ def test_recheck_no_result_checks_all_unavailable_and_clears_recovered(tmp_path,
     monkeypatch.setattr(update_mod, "_collect_recent_ids", lambda days: [])
     monkeypatch.setattr(update_mod, "fetch_all_ids", lambda **kwargs: ["101", "102", "103"])
     monkeypatch.setattr(update_mod, "scheduled_rechecks", lambda ids: set())
-    monkeypatch.setattr(update_mod, "record_requests", lambda *a, **kw: None)
     monkeypatch.setattr(update_mod, "commit_precedent", lambda *a, **kw: "sha")
 
     for serial in ("101", "102", "103"):
@@ -723,7 +729,6 @@ def test_resolve_output_path_reuses_existing_suffixed_file_and_avoids_reverse_or
         ],
     )
     monkeypatch.setattr(update_mod, "fetch_all_ids", lambda **kwargs: ["1000", "2000"])
-    monkeypatch.setattr(update_mod, "record_requests", lambda *a, **kw: None)
     monkeypatch.setattr(
         update_mod,
         "get_precedent_detail",

@@ -152,7 +152,7 @@ def test_unresolved_duplicates_preserve_snapshot_and_tree(tmp_path, monkeypatch,
     last_serial = rows[-1].findtext("행정규칙일련번호")
 
     def broken(url, params):
-        if failure in {"no_result", "malformed_xml"} and "LID" in params:
+        if failure in {"no_result", "malformed_xml", "network_error"} and "LID" in params:
             return SimpleNamespace(content="<Law>일치하는 행정규칙이 없습니다</Law>".encode())
         response = request(url, params)
         if "ID" not in params:

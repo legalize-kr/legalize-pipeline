@@ -42,3 +42,16 @@ def test_atomic_write_bytes_error_cleanup(tmp_path: Path):
     assert not target.exists()
     tmp_files = list(tmp_path.glob("*.tmp"))
     assert tmp_files == [], f"Temp files not cleaned up: {tmp_files}"
+
+
+def test_short_writes_do_not_install_truncated_xml(tmp_path, monkeypatch):
+    target = tmp_path / "detail.xml"
+    raw = "<doc>원문</doc>".encode()
+    write = os.write
+    monkeypatch.setattr(os, "write", lambda fd, data: write(fd, data[:3]))
+    atomic_write_bytes(target, raw)
+    assert target.read_bytes() == raw
+    monkeypatch.setattr(os, "write", lambda fd, data: 0)
+    with pytest.raises(OSError):
+        atomic_write_bytes(target, b"replacement")
+    assert target.read_bytes() == raw and not list(tmp_path.glob("*.tmp"))

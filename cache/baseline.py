@@ -39,7 +39,7 @@ def write_json(path: Path, payload: dict[str, int]) -> None:
     temporary.replace(path)
 
 
-def validate_and_update(cache_dir: Path, output: Path) -> dict[str, int]:
+def validate_and_update(cache_dir: Path, output: Path, *, check_only: bool = False) -> dict[str, int]:
     baseline_path = cache_dir / ".cache-baseline.json"
     counts = count_files(cache_dir)
     baseline = json.loads(baseline_path.read_text(encoding="utf-8")) if baseline_path.exists() else {}
@@ -60,7 +60,8 @@ def validate_and_update(cache_dir: Path, output: Path) -> dict[str, int]:
         raise RuntimeError(f"cache file-count regressions: {len(failures)}")
 
     write_json(output, counts)
-    write_json(baseline_path, counts)
+    if not check_only:
+        write_json(baseline_path, counts)
     print(f"Wrote {output}: {counts}")
     return counts
 
@@ -69,8 +70,9 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--cache-dir", type=Path, required=True)
     parser.add_argument("--output", type=Path, default=Path("cache-baseline.json"))
+    parser.add_argument("--check-only", action="store_true", help="Write the counts without updating the last good baseline")
     args = parser.parse_args()
-    validate_and_update(args.cache_dir, args.output)
+    validate_and_update(args.cache_dir, args.output, check_only=args.check_only)
 
 
 if __name__ == "__main__":

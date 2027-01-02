@@ -120,10 +120,10 @@ jobs:
         continue-on-error: true
         if: ${{ inputs.precedents_only != true }}
         working-directory: ${{ env.PIPELINE_REPO }}
-        env:
+        env: &laws_env
           LAW_OC: ${{ secrets.LAW_OC }}
           LAW_API_REQUEST_DELAY_SECONDS: '0.2'
-        run: |
+        run: &fetch_laws |
           . "$WORKSPACE_ROOT/.venv/bin/activate"
           # --refresh-history: lsHistory 캐시를 우회하고 재조회해
           # 타법개정 등 lawSearch.do가 반환하지 않는 MST까지 포괄 수집
@@ -178,7 +178,7 @@ jobs:
 
       # Finish independent fetches first. Each wait stays below the six-hour step limit.
       - name: Wait for the shared API budget to reset
-        if: &quota_reset ${{ steps.fetch_precedents.outputs.quota_reset || steps.fetch_admrules.outputs.quota_reset || steps.fetch_ordinances.outputs.quota_reset }}
+        if: &quota_reset ${{ steps.fetch_laws.outputs.quota_reset || steps.fetch_precedents.outputs.quota_reset || steps.fetch_admrules.outputs.quota_reset || steps.fetch_ordinances.outputs.quota_reset }}
         env: &wait_env
           RESET_AT: *quota_reset
         run: &wait_for_quota |
@@ -193,6 +193,14 @@ jobs:
         if: *quota_reset
         env: *wait_env
         run: *wait_for_quota
+
+      - name: Retry laws cache after quota reset
+        id: retry_laws
+        if: ${{ steps.fetch_laws.outputs.quota_reset }}
+        continue-on-error: true
+        working-directory: ${{ env.PIPELINE_REPO }}
+        env: *laws_env
+        run: *fetch_laws
 
       - name: Retry precedents cache after quota reset
         id: retry_precedents
@@ -226,7 +234,7 @@ jobs:
         working-directory: ${{ env.PIPELINE_REPO }}
         run: |
           . "$WORKSPACE_ROOT/.venv/bin/activate"
-          python -m cache.baseline --cache-dir "$LEGALIZE_CACHE_DIR" --output cache-baseline.json
+          python -m cache.baseline --cache-dir "$LEGALIZE_CACHE_DIR" --output cache-baseline.json --check-only
 
       - name: Upload baseline artifact
         uses: actions/upload-artifact@v7
@@ -238,6 +246,7 @@ jobs:
       - name: Report cache fetch failures
         if: always()
         env:
+          RETRY_LAWS: ${{ steps.retry_laws.outcome }}
           RETRY_PRECEDENTS: ${{ steps.retry_precedents.outcome }}
           RETRY_ADMRULES: ${{ steps.retry_admrules.outcome }}
           RETRY_ORDINANCES: ${{ steps.retry_ordinances.outcome }}
@@ -253,12 +262,13 @@ jobs:
             echo "- ordinances: ${{ steps.fetch_ordinances.outcome }}"
             echo
             echo "Fetch outcomes after quota reset:"
+            echo "- laws: $RETRY_LAWS"
             echo "- precedents: $RETRY_PRECEDENTS"
             echo "- admrules: $RETRY_ADMRULES"
             echo "- ordinances: $RETRY_ORDINANCES"
           } >> "$GITHUB_STEP_SUMMARY"
           failed=0
-          if [ "${{ steps.fetch_laws.outcome }}" = "failure" ]; then
+          if [ "${{ steps.fetch_laws.outcome }}" = "failure" ] && [ "$RETRY_LAWS" != "success" ]; then
             echo "::error::Laws cache fetch failed"
             failed=1
           fi
@@ -275,3 +285,9 @@ jobs:
             failed=1
           fi
           exit "$failed"
+
+      - name: Save the verified cache baseline
+        working-directory: ${{ env.PIPELINE_REPO }}
+        run: |
+          cp cache-baseline.json "$LEGALIZE_CACHE_DIR/.cache-baseline.json.tmp"
+          mv "$LEGALIZE_CACHE_DIR/.cache-baseline.json.tmp" "$LEGALIZE_CACHE_DIR/.cache-baseline.json"

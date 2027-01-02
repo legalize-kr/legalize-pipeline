@@ -36,7 +36,6 @@ def _isolate(tmp_path, monkeypatch):
 
     monkeypatch.setattr(update, "datetime", Today)
     monkeypatch.setattr(api_client, "ensure_headroom", lambda **kw: None)
-    monkeypatch.setattr(api_client, "record_requests", lambda *a, **kw: None)
     monkeypatch.setattr(cache, "CACHE_DIR", tmp_path / "cache")
     monkeypatch.setattr(failures, "FAILED_FILE", tmp_path / "failures.json")
     monkeypatch.setattr(checkpoint, "CHECKPOINT_FILE", tmp_path / "checkpoint.json")
@@ -48,6 +47,7 @@ def _isolate(tmp_path, monkeypatch):
     _page(2, (2, "102", "unknown", "2022.1.1")),
 ])
 def test_rejects_incomplete_history_before_publication(monkeypatch, second):
+    monkeypatch.setattr("time.sleep", lambda _: None)
     pages = [_page(2, (1, "101", "현행", "2021.1.1")), second]
     monkeypatch.setattr(api_client, "_request", lambda url, params: pages[int(params["page"]) - 1])
     with pytest.raises(RuntimeError, match="law history"):
@@ -255,10 +255,11 @@ def test_published_law_restores_missing_history_on_another_runner(tmp_path, monk
     assert calls == ["293659"] * (1 if has_xml else 2)
 
 
-def test_published_cache_recovery_requires_exact_git_content(tmp_path, monkeypatch, caplog):
+@pytest.mark.parametrize("damaged", [False, True])
+def test_published_cache_recovery_requires_exact_git_content(tmp_path, monkeypatch, caplog, damaged):
     repo, xml, calls = _daily_laws(monkeypatch, tmp_path, ordinary=True)
     mst = "293659"
-    previous = cache.get_detail(mst)
+    previous = b"<broken" if damaged else cache.get_detail(mst)
     assert update.update(check_full_list=True) == 1
     cache.put_detail(mst, previous)
     cache.put_history("농수산물 품질관리법 시행규칙", [])

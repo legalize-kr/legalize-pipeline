@@ -83,8 +83,8 @@ def test_legacy_cached_no_result_is_not_a_valid_decision():
 
 @responses_lib.activate
 def test_get_precedent_detail_refresh_bypasses_cache(tmp_path: Path):
-    cached = """<?xml version="1.0" encoding="UTF-8"?><PrecService><판례정보일련번호>123456</판례정보일련번호><사건명>old</사건명></PrecService>""".encode("utf-8")
-    refreshed = """<?xml version="1.0" encoding="UTF-8"?><PrecService><판례정보일련번호>123456</판례정보일련번호><사건명>new</사건명></PrecService>""".encode("utf-8")
+    cached = """<?xml version="1.0" encoding="UTF-8"?><PrecService><판례정보일련번호>123456</판례정보일련번호><사건명>old</사건명><판례내용>원문</판례내용></PrecService>""".encode("utf-8")
+    refreshed = """<?xml version="1.0" encoding="UTF-8"?><PrecService><판례정보일련번호>123456</판례정보일련번호><사건명>new</사건명><판례내용>수정</판례내용></PrecService>""".encode("utf-8")
     prec_cache.put_detail("123456", cached)
     responses_lib.add(
         responses_lib.GET, f"{LAW_API_BASE}/lawService.do", body=refreshed, status=200

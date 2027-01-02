@@ -110,3 +110,21 @@ def test_pagination_stops_when_page_underfull():
 
     assert len(result) == 2
     assert len(responses_lib.calls) == 1
+
+
+def test_history_cycle_with_no_advertised_total_cannot_loop_or_poison_cache(monkeypatch):
+    calls = []
+
+    def request(url, params):
+        page = int(params["page"])
+        calls.append(page)
+        assert page <= 3
+        body = _page([_row(str(1000 * (1 + page % 2) + n), "예시법") for n in range(10)])
+        return type("History", (), {"text": body})()
+
+    monkeypatch.setattr(api_client, "_request", request)
+    monkeypatch.setattr("time.sleep", lambda _: None)
+    with pytest.raises(RuntimeError, match="Inconsistent law history"):
+        api_client.get_law_history("예시법")
+    assert calls == [1, 2, 3] * 3
+    assert law_cache.get_history("예시법") is None

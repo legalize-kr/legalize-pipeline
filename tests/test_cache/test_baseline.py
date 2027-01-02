@@ -79,3 +79,13 @@ def test_regression_does_not_replace_last_good_baseline(tmp_path: Path):
 
     assert baseline_path.read_bytes() == original
     assert output.read_text(encoding="utf-8") == "previous artifact\n"
+
+
+def test_check_only_writes_artifact_without_changing_last_good_baseline(tmp_path):
+    root = tmp_path / "cache"
+    before = _write_baseline(root, detail=1)
+    _write_files(root, "detail", 3)
+    output = tmp_path / "counts.json"
+    validate_and_update(root, output, check_only=True)
+    assert json.loads(output.read_text())["detail"] == 3
+    assert json.loads(before.read_text())["detail"] == 1

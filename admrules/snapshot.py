@@ -728,14 +728,31 @@ def _refresh_changed_details(rules: dict, repo: Path, paths: dict[str, str], req
 
     if changed:
         logger.info("Rechecking %s selected administrative rules against live details", len(changed))
+
+    def checked_refresh(item):
+        # Keep all missing serials in one recheck, even when the first failure
+        # would otherwise stop iteration over the remaining workers.
+        try:
+            return refresh(item)
+        except NoResultError as exc:
+            return exc
+
+    missing = []
     replacements = {}
     with detail_workers(workers) as pool:
-        for index, result in enumerate(pool.map(refresh, changed), 1):
-            if result:
+        for index, result in enumerate(pool.map(checked_refresh, changed), 1):
+            if isinstance(result, NoResultError):
+                missing.append(result)
+            elif result:
                 identity, replacement = result
                 replacements[identity] = replacement
             if index % 1000 == 0:
                 logger.info("Verified %s/%s selected administrative rules", index, len(changed))
+    if len(missing) == 1:
+        raise missing[0]
+    if missing:
+        serials = set().union(*(exc.serials for exc in missing))
+        raise NoResultError(f"Missing {len(serials)} current details: {sorted(serials)[:10]}", serials)
     return len(changed), replacements
 
 

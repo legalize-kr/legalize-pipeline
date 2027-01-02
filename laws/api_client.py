@@ -19,20 +19,17 @@ from .config import (
 )
 from .history_allowlist import load_allowlist as load_empty_history_allowlist
 from core.http import make_request
-from core.quota_budget import ensure_headroom, record_requests
+from core.inventory import InventoryChanged, check_page, retry_inventory
+from core.quota_budget import ensure_headroom, record_attempt
+from core.source_xml import (
+    RepeatedPageCheck, RepeatedSourceError, parse_xml, read_search, read_xml, require_success, search_text, xml_error_page,
+)
 from core.throttle import Throttle
 
 logger = logging.getLogger(__name__)
 
 _throttle = Throttle(REQUEST_DELAY_SECONDS)
 _EMPTY_HISTORY_RETRIES = min(MAX_RETRIES, 3)
-
-
-def _raise_if_api_error(root: ElementTree.Element, context: str) -> None:
-    result = root.findtext("result", "")
-    if result and "실패" in result:
-        message = root.findtext("msg", "")
-        raise RuntimeError(f"API error for {context}: {result} - {message}")
 
 
 def _raise_if_html_api_error(text: str, context: str) -> None:
@@ -42,11 +39,8 @@ def _raise_if_html_api_error(text: str, context: str) -> None:
     result = unescape(re.sub(r"<[^>]+>", "", result_match.group(1)).strip())
     if "실패" not in result:
         return
-    message_match = re.search(r"<msg>\s*(.*?)\s*</msg>", text, re.DOTALL)
-    message = ""
-    if message_match:
-        message = unescape(re.sub(r"<[^>]+>", "", message_match.group(1)).strip())
-    raise RuntimeError(f"API error for {context}: {result} - {message}")
+    reason = "사용자 정보 검증 실패" if "사용자 정보 검증" in result else "요청 실패"
+    raise RuntimeError(f"API error for {context}: {reason}")
 
 
 def _absolute_law_url(value: str) -> str:
@@ -85,6 +79,24 @@ def _attachments_from_xml(root: ElementTree.Element) -> list[dict]:
     return attachments
 
 
+class RepeatedDetailFailure(RepeatedSourceError):
+    description = "law detail error page for MST"
+
+
+def _missing_page(status: int, raw: bytes) -> bool:
+    if status == 200:
+        return xml_error_page(raw)
+    if status not in (404, 500):
+        return False
+    try:
+        root = ElementTree.fromstring(raw)
+    except (ElementTree.ParseError, LookupError, ValueError):
+        return False
+    ns = "{http://www.w3.org/1999/xhtml}"
+    return (root.tag == ns + "html" and root.findtext(f"{ns}head/{ns}title") == "국가법령정보센터 | 오류페이지"
+            and root.findtext(f".//{ns}h2", "").strip() == ":: 페이지를 찾을수 없습니다.")
+
+
 def _request(
     url: str,
     params: dict,
@@ -92,12 +104,17 @@ def _request(
     max_retries: int = MAX_RETRIES,
 ) -> requests.Response:
     """Make a throttled request with retry and exponential backoff."""
+    def identify(status: int, raw: bytes) -> RepeatedDetailFailure | None:
+        return RepeatedDetailFailure(params["MST"], raw) if _missing_page(status, raw) else None
+
     return make_request(
         url, params,
         throttle=_throttle,
         api_key=LAW_API_KEY,
         max_retries=max_retries,
         backoff_base=BACKOFF_BASE_SECONDS,
+        on_attempt=lambda: record_attempt("laws"),
+        non_retry_error=RepeatedPageCheck(identify) if "MST" in params else None,
     )
 
 
@@ -130,30 +147,49 @@ def search_laws(
     if date_from and date_to:
         params["ancYd"] = f"{date_from}~{date_to}"
 
-    resp = _request(f"{LAW_API_BASE}/lawSearch.do", params)
-    root = ElementTree.fromstring(resp.content)
-    _raise_if_api_error(root, f"law search query={query!r}")
+    _, root = read_search(lambda: _request(f"{LAW_API_BASE}/lawSearch.do", params), params)
+    fields = (
+        "법령일련번호", "현행연혁코드", "법령명한글", "법령약칭명",
+        "법령ID", "공포일자", "공포번호", "제개정구분명",
+        "소관부처명", "시행일자", "법령상세링크",
+    )
+    items = [{name: search_text(item.find(name), page) for name in fields} for item in root.findall(".//law")]
+    return {"totalCnt": int(root.findtext("totalCnt")), "page": page, "laws": items}
 
-    total = root.findtext("totalCnt", "0")
-    page_num = root.findtext("page", "1")
 
-    laws = []
-    for item in root.findall(".//law"):
-        laws.append({
-            "법령일련번호": item.findtext("법령일련번호", ""),
-            "현행연혁코드": item.findtext("현행연혁코드", ""),
-            "법령명한글": item.findtext("법령명한글", ""),
-            "법령약칭명": item.findtext("법령약칭명", ""),
-            "법령ID": item.findtext("법령ID", ""),
-            "공포일자": item.findtext("공포일자", ""),
-            "공포번호": item.findtext("공포번호", ""),
-            "제개정구분명": item.findtext("제개정구분명", ""),
-            "소관부처명": item.findtext("소관부처명", ""),
-            "시행일자": item.findtext("시행일자", ""),
-            "법령상세링크": item.findtext("법령상세링크", ""),
-        })
-
-    return {"totalCnt": int(total), "page": int(page_num), "laws": laws}
+@retry_inventory
+def collect_laws(search, *, max_pages: int | None = None, **filters) -> list[dict]:
+    """Read a single coherent current or date-filtered law inventory."""
+    rows = []
+    issuances = {}
+    seen = set()
+    fields = ("법령ID", "법령명한글", "공포일자", "공포번호", "소관부처명", "제개정구분명")
+    total = None
+    page = 1
+    while True:
+        result = search(query="", page=page, display=100, **filters)
+        if total is None:
+            total = result["totalCnt"]
+            if max_pages is not None and total > max_pages * 100:
+                raise RuntimeError(f"laws.update pagination exceeded max_pages={max_pages} (totalCnt={total})")
+            if not total and not filters.get("date_from"):
+                raise InventoryChanged("Incomplete full law inventory")
+        check_page(result, "laws", page, 100, total)
+        for row in result["laws"]:
+            mst = row.get("법령일련번호") or ""
+            key = (mst, row.get("현행연혁코드"), row.get("시행일자"))
+            if not mst.isascii() or not mst.isdecimal() or key in seen:
+                raise InventoryChanged(f"Invalid or repeated law row on page {page}")
+            seen.add(key)
+            # One issuance can have both current and future effective dates.
+            issuance = tuple(row.get(k) for k in fields)
+            if issuances.setdefault(mst, issuance) != issuance:
+                raise InventoryChanged(f"Conflicting law issuance MST={mst} on page {page}")
+        rows.extend(result["laws"])
+        logger.info("Search page %s: %s/%s", page, len(rows), total)
+        if len(rows) == total:
+            return rows
+        page += 1
 
 
 def _item_from_xml(node: ElementTree.Element) -> dict:
@@ -182,6 +218,32 @@ def _subparagraphs_from_xml(paragraph: ElementTree.Element) -> list[dict]:
     return subparagraphs
 
 
+def _require_law(root: ElementTree.Element, mst: str, *, live: bool = False) -> None:
+    # Most lawService responses omit the serial. The publisher additionally
+    # matches the title, date and all joint issuers against lsHistory.
+    key = root.get("법령키")
+    identity = root.findtext("기본정보/법령ID", "")
+    issued = root.findtext("기본정보/공포일자", "")
+    number = root.findtext("기본정보/공포번호", "")
+    if (root.tag not in ({"법령"} if live else {"법령", "law"})
+            or key is not None and (not identity or not issued or key != identity + issued + number
+                                    or root.find(".//조문단위") is None)
+            or not root.findtext("기본정보/법령명_한글", "").strip()
+            or root.findtext("기본정보/법령일련번호", mst) != mst):
+        raise RuntimeError(f"Unexpected law response for MST={mst}")
+
+
+def cached_law_root(mst: str, raw: bytes) -> ElementTree.Element | None:
+    try:
+        root = parse_xml(raw, f"law XML cache MST={mst}")
+        require_success(root, f"law cache MST={mst}")
+        _require_law(root, mst)
+        return root
+    except (ElementTree.ParseError, RuntimeError):
+        logger.warning("Invalid law cache MST=%s", mst)
+        return None
+
+
 def get_law_detail(
     mst_id: str | int,
     *,
@@ -198,25 +260,17 @@ def get_law_detail(
         "type": "XML",
     }
 
-    cached = None if live else cache.get_detail(str(mst_id))
-    if cached:
-        logger.debug(f"Cache hit: detail MST={mst_id}")
+    mst = str(mst_id)
+    cached = None if live else cache.get_detail(mst)
+    root = cached_law_root(mst, cached) if cached is not None else None
+    if root is not None:
         raw = cached
     else:
-        if live:
-            ensure_headroom(expected_requests=1, corpus="laws")
-            record_requests(1, corpus="laws")
-        resp = _request(
-            f"{LAW_API_BASE}/lawService.do",
-            params,
-            max_retries=max_retries,
+        raw, root = read_xml(
+            lambda: _request(f"{LAW_API_BASE}/lawService.do", params, max_retries=max_retries),
+            f"law XML MST={mst}", retries=min(1, max_retries),
         )
-        raw = resp.content
-
-    root = ElementTree.fromstring(raw)
-    _raise_if_api_error(root, f"MST {mst_id}")
-    if live and (root.tag != "법령" or root.findtext("기본정보/법령일련번호", str(mst_id)) != str(mst_id)):
-        raise RuntimeError(f"Unexpected law response for MST={mst_id}")
+        _require_law(root, mst, live=live)
 
     # Parse metadata
     metadata = {
@@ -267,8 +321,8 @@ def get_law_detail(
         })
 
     # Cache raw XML after successful parse (skip error responses)
-    if not cached and not live:
-        cache.put_detail(str(mst_id), raw)
+    if not live and raw != cached:
+        cache.put_verified_detail(mst, metadata["법령ID"], raw)
 
     return {
         "metadata": metadata,
@@ -298,6 +352,38 @@ def normalize_history_law_name(value: str) -> str:
         str.maketrans({"·": "ㆍ", "・": "ㆍ", "･": "ㆍ"})
     )
     return re.sub(r"\s+", "", normalized)
+
+
+def validate_issuance(listed: dict, detail: dict) -> None:
+    """Compare the law title, date and all (type, number) pairs against lsHistory."""
+    mst = listed["법령일련번호"]
+    meta = detail["metadata"]
+    if (not meta.get("법령ID") or meta["공포일자"] != listed["공포일자"]
+            or normalize_history_law_name(meta["법령명한글"]) != normalize_history_law_name(listed["법령명한글"])):
+        raise RuntimeError(f"Law detail does not match the listed issuance for MST={mst}")
+    if "," not in listed["법령구분"] and "," not in listed["공포번호"]:
+        if (meta["법령구분"] != listed["법령구분"] or not meta["공포번호"]
+                or meta["공포번호"].lstrip("0") != listed["공포번호"].lstrip("0")):
+            raise RuntimeError(f"Law detail does not match the listed issuance for MST={mst}")
+        return
+
+    # Match the full set of ministry/number pairs, then sort by the XML primary.
+    basic = ElementTree.fromstring(detail["raw_xml"]).find("기본정보")
+    kinds = [kind.strip() for kind in listed["법령구분"].split(",")]
+    numbers = [number.strip() for number in listed["공포번호"].split(",")]
+    if kinds[-1] == numbers[-1] == "":
+        # lsHistory can leave one empty joint slot after a single issuer.
+        kinds.pop()
+        numbers.pop()
+    if basic is not None and len(kinds) == len(numbers) and all(kinds):
+        pairs = [(basic.findtext("법종구분", ""), basic.findtext("공포번호", ""))]
+        pairs.extend((order.findtext("공동부령구분", ""), order.findtext("공포번호", ""))
+                     for order in basic.findall("공동부령정보/공동부령"))
+        if (pairs[0] == (detail["metadata"]["법령구분"], detail["metadata"]["공포번호"])
+                and all(n.isdecimal() for n in numbers) and all(n.isdecimal() for _, n in pairs)
+                and sorted((k, int(n)) for k, n in zip(kinds, numbers)) == sorted((k, int(n)) for k, n in pairs)):
+            return
+    raise RuntimeError(f"Joint order does not match the listed issuance for MST={mst}")
 
 
 def _active_known_empty_history(law_name: str) -> dict | None:
@@ -373,6 +459,12 @@ def _history_rows(rows: list[str]):
         }
 
 
+def _history_total(text: str) -> int | None:
+    count = re.search(r"총\s*<strong>([0-9]+)</strong>", text)
+    return int(count[1]) if count else None
+
+
+@retry_inventory
 def fetch_history_inventory(*, display: int = 500) -> dict[str, dict]:
     """Read lsHistory independently of current names, including standalone repeals."""
     inventory = {}
@@ -384,18 +476,17 @@ def fetch_history_inventory(*, display: int = 500) -> dict[str, dict]:
             "target": "lsHistory", "query": "", "type": "HTML",
             "display": str(display), "page": str(page),
         })
-        record_requests(1, corpus="laws")
         _raise_if_html_api_error(resp.text, f"law history page {page}")
-        count = re.search(r"총\s*<strong>([0-9]+)</strong>", resp.text)
-        if not count or not int(count[1]):
-            raise RuntimeError(f"Missing law history total on page {page}")
+        count = _history_total(resp.text)
+        if not count:
+            raise InventoryChanged(f"Missing law history total on page {page}")
         if total is None:
-            total = int(count[1])
+            total = count
             ensure_headroom(expected_requests=(total - 1) // display, corpus="laws")
         offset = (page - 1) * display
         rows = list(_history_rows(re.findall(r"<tr[^>]*>(.*?)</tr>", resp.text, re.DOTALL)))
-        if int(count[1]) != total or len(rows) != min(display, total - offset):
-            raise RuntimeError(f"Incomplete law history on page {page}")
+        if count != total or len(rows) != min(display, total - offset):
+            raise InventoryChanged(f"Incomplete law history on page {page}")
         for index, (cells, entry) in enumerate(rows, offset + 1):
             if (len(cells) != 9 or cells[0] != str(index) or not entry["법령명한글"]
                     or not re.fullmatch(r"[0-9]{8}", entry["공포일자"])
@@ -405,7 +496,7 @@ def fetch_history_inventory(*, display: int = 500) -> dict[str, dict]:
             previous = inventory.get(serial)
             # A single promulgation can have several effective dates.
             if previous and any(previous[k] != v for k, v in entry.items() if k != "시행일자"):
-                raise RuntimeError(f"Conflicting law history rows for MST={serial}")
+                raise InventoryChanged(f"Conflicting law history rows for MST={serial}")
             if not previous or cells[8] != "연혁":
                 inventory[serial] = {**entry, "현행연혁코드": cells[8]}
         if page * display >= total:
@@ -413,11 +504,14 @@ def fetch_history_inventory(*, display: int = 500) -> dict[str, dict]:
         page += 1
 
 
+@retry_inventory
 def _fetch_history_query(query: str, normalized_law_name: str) -> tuple[list[dict], set[str]]:
     """Fetch one lsHistory query and retain rows matching the target full name."""
 
     entries: list[dict] = []
     candidate_names: set[str] = set()
+    total = None
+    seen_pages = set()
     page = 1
     while True:
         resp = _request(f"{LAW_API_BASE}/lawSearch.do", {
@@ -430,14 +524,28 @@ def _fetch_history_query(query: str, normalized_law_name: str) -> tuple[list[dic
         _raise_if_html_api_error(resp.text, f"law history query={query!r}")
 
         rows = re.findall(r"<tr[^>]*>(.*?)</tr>", resp.text, re.DOTALL)
-        for _, entry in _history_rows(rows):
+        batch = list(_history_rows(rows))
+        count = _history_total(resp.text)
+        if page == 1:
+            total = count
+        offset = (page - 1) * 100
+        if total is not None:
+            if (count != total or len(batch) != min(100, total - offset)
+                    or any(cells[0] != str(i) for i, (cells, _) in enumerate(batch, offset + 1))):
+                raise InventoryChanged(f"Incomplete law history query on page {page}")
+        else:
+            signature = tuple(entry["법령일련번호"] for _, entry in batch)
+            if count is not None or (len(rows) >= 10 and (not batch or signature in seen_pages)):
+                raise InventoryChanged(f"Inconsistent law history query on page {page}")
+            seen_pages.add(signature)
+        for _, entry in batch:
             name = entry["법령명한글"]
             candidate_names.add(name)
             if normalize_history_law_name(name) != normalized_law_name:
                 continue
             entries.append(entry)
 
-        if len(rows) < 10:
+        if (page * 100 >= total if total is not None else len(rows) < 10):
             break
         page += 1
 

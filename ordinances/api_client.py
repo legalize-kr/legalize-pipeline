@@ -9,6 +9,10 @@ from xml.etree import ElementTree
 import requests
 
 from core.http import make_request
+from core.quota_budget import record_attempt
+from core.source_xml import (
+    RepeatedPageCheck, RepeatedSourceError, can_check_alternate, error_script, no_match, read_search, read_xml, search_text,
+)
 from core.throttle import Throttle
 
 from . import cache
@@ -32,39 +36,37 @@ class NoResultError(RuntimeError):
     """Raised when the detail endpoint returns a deterministic no-result XML."""
 
 
-class UpstreamXMLFailure(RuntimeError):
-    """Two identical server-side XML failures for the requested revision."""
-
-    def __init__(self, serial: str, page: bytes):
-        super().__init__(f"Repeated upstream CDATA error for ordinance MST={serial}")
-        self.serial = serial
-        self.sha256 = hashlib.sha256(page).hexdigest()
+class UpstreamXMLFailure(RepeatedSourceError):
+    description = "upstream CDATA error for ordinance MST"
 
 
-def _invalid_cdata_page(raw: bytes, serial: str) -> bool:
-    try:
-        root = ElementTree.fromstring(raw)
-    except ElementTree.ParseError:
-        return False
-    ns = "{http://www.w3.org/1999/xhtml}"
-    if root.tag != ns + "html" or [child.tag for child in root] != [ns + "head", ns + "body"]:
-        return False
-    head, body = root
-    if (len(body) or (body.text or "").strip() or head.findtext(ns + "title") != "Error"
-            or len(head.findall(ns + "script")) != 1):
-        return False
+class IncompleteSourceXML(RepeatedSourceError):
+    description = "upstream EOF for ordinance MST"
+
+
+class PendingXML(RepeatedSourceError):
+    """Both MST and ID returned the identical upstream EOF page. Lists still need verification."""
+
+    description = "upstream EOF by both keys for ordinance MST"
+
+
+def _source_error(raw: bytes, serial: str) -> RepeatedSourceError | None:
+    script = error_script(raw)
+    prefix = (r'\s*alert\("언마샬링 중 에러 발생 : javax\.xml\.bind\.UnmarshalException\s*'
+              r'- with linked exception:\s*\[org\.xml\.sax\.SAXParseException; ')
+    suffix = r'\]"\);\s*history\.back\(\);\s*'
+    if re.fullmatch(prefix + r'Premature end of file\.' + suffix, script):
+        return IncompleteSourceXML(serial, raw)
     match = re.fullmatch(
-        r'\s*alert\("언마샬링 중 에러 발생 : javax\.xml\.bind\.UnmarshalException\s*'
-        r'- with linked exception:\s*\[org\.xml\.sax\.SAXParseException; systemId: '
+        prefix + r'systemId: '
         r'file:/[\w/]+/ORDIN/OrdinInfo/[0-9]+/([0-9]+)_KO\.xml; '
         r'lineNumber: [0-9]+; columnNumber: [0-9]+; An invalid XML character '
-        r'\(Unicode: 0x([0-9a-fA-F]{1,4})\) was found in the CDATA section\.\]"\);\s*history\.back\(\);\s*',
-        head.findtext(ns + "script") or "",
+        r'\(Unicode: 0x([0-9a-fA-F]{1,4})\) was found in the CDATA section\.' + suffix, script,
     )
     if not match or match[1] != serial:
-        return False
+        return None
     code = int(match[2], 16)
-    return code < 32 and code not in (9, 10, 13)
+    return UpstreamXMLFailure(serial, raw) if code < 32 and code not in (9, 10, 13) else None
 
 
 def _request(
@@ -74,55 +76,28 @@ def _request(
     on_attempt: Callable[[], None] | None = None,
     timeout: float = 30,
     non_retry_statuses: Collection[int] = (),
+    max_retries: int | None = None,
 ) -> requests.Response:
-    attempts = 0
-    first_page = None
     serial = params.get("MST")
-
-    def attempt() -> None:
-        nonlocal attempts
-        attempts += 1
-        if on_attempt:
-            on_attempt()
-
-    def check_error(error: requests.RequestException) -> bool:
-        nonlocal first_page
-        response = error.response
-        if response is not None and (response.status_code == 404 or response.status_code in non_retry_statuses):
-            if first_page:
-                raise RuntimeError(f"Changed upstream error for ordinance {serial}") from error
-            return response.status_code in non_retry_statuses
-        if response is not None and response.status_code == 200:
-            if attempts == 1 and _invalid_cdata_page(response.content, serial):
-                first_page = response.content
-            elif attempts == 2 and first_page and response.content == first_page:
-                raise UpstreamXMLFailure(serial, first_page) from error
-        return False
-
+    check = RepeatedPageCheck(lambda status, raw: _source_error(raw, serial) if status == 200 else None)
     response = make_request(
         url,
         params,
         throttle=_throttle,
         api_key=LAW_API_KEY,
-        max_retries=MAX_RETRIES,
+        max_retries=MAX_RETRIES if max_retries is None else max_retries,
         backoff_base=BACKOFF_BASE_SECONDS,
-        non_retry_statuses=() if serial else non_retry_statuses,
-        non_retry_error=check_error if serial else None,
-        on_attempt=attempt if serial else on_attempt,
+        non_retry_statuses=non_retry_statuses,
+        non_retry_error=check if serial else None,
+        on_attempt=on_attempt or (lambda: record_attempt("ordinances")),
         timeout=timeout,
     )
-    if first_page:
+    if check.first:
         detail = parse_ordinance_xml(response.content)
         if detail["metadata"]["자치법규일련번호"] != serial:
             raise RuntimeError(f"Unconfirmed recovery for ordinance {serial}")
         _require_body(detail)
     return response
-
-
-def _require_no_api_error(root: ElementTree.Element, context: str) -> None:
-    result = root.findtext("result")
-    if result and "실패" in result:
-        raise RuntimeError(f"API error ({context}): {result} - {root.findtext('msg', '')}")
 
 
 def _list_items(root: ElementTree.Element) -> list[ElementTree.Element]:
@@ -142,6 +117,8 @@ def search_ordinances(
     ordinance_type: str = "",
     date_range: str = "",
     nw: str = "1",
+    check_quota: bool = True,
+    on_request_attempt: Callable[[], None] | None = None,
 ) -> dict:
     """Search ordinance metadata via lawSearch.do target=ordin."""
     params = {
@@ -162,27 +139,17 @@ def search_ordinances(
     if date_range:
         params["ancYd"] = date_range
 
-    for attempt in range(MAX_RETRIES + 1):
-        resp = _request(f"{LAW_API_BASE}/lawSearch.do", params)
-        try:
-            root = ElementTree.fromstring(resp.content)
-            break
-        except ElementTree.ParseError:
-            if attempt == MAX_RETRIES:
-                raise
-            logger.warning(
-                "Malformed ordinance search XML for page %s; retrying (%s/%s)",
-                page,
-                attempt + 1,
-                MAX_RETRIES,
-            )
-    _require_no_api_error(root, f"ordin search page {page}")
-    total = int(root.findtext("totalCnt", "0") or 0)
-    page_num = int(root.findtext("page", "0") or 0)
-    items = []
-    for item in _list_items(root):
-        items.append({child.tag: child.text or "" for child in item})
-    return {"totalCnt": total, "page": page_num, "ordinances": items, "raw_xml": resp.content}
+    def fetch():
+        if on_request_attempt:
+            return _request(f"{LAW_API_BASE}/lawSearch.do", params, on_attempt=on_request_attempt)
+        if not check_quota:
+            return _request(f"{LAW_API_BASE}/lawSearch.do", params,
+                            on_attempt=lambda: record_attempt("ordinances", check_quota=False))
+        return _request(f"{LAW_API_BASE}/lawSearch.do", params)
+
+    raw, root = read_search(fetch, params, retries=MAX_RETRIES)
+    items = [{child.tag: search_text(child, page) for child in item} for item in _list_items(root)]
+    return {"totalCnt": int(root.findtext("totalCnt")), "page": page, "ordinances": items, "raw_xml": raw}
 
 
 def get_ordinance_detail(
@@ -202,8 +169,35 @@ def get_ordinance_detail(
         if cached and cache.matches_detail(cached, ordinance_id, mst, publication_entry):
             logger.debug("Cache hit: ordinance detail cache_key=%s", cache_key)
             return cached
-    raw = live_detail(ordinance_id, mst=mst, on_request_attempt=on_request_attempt,
-                      retry_not_found=publication_entry is not None)
+    try:
+        raw = live_detail(ordinance_id, mst=mst, on_request_attempt=on_request_attempt,
+                          retry_not_found=publication_entry is not None)
+    except (ElementTree.ParseError, requests.RequestException, IncompleteSourceXML) as exc:
+        if isinstance(exc, requests.RequestException) and not can_check_alternate(exc):
+            raise
+        row = publication_entry or {}
+        if (not mst or row.get("자치법규일련번호") != mst or row.get("자치법규ID") != ordinance_id
+                or not all(row.get(k) for k in ("자치법규명", "지자체기관명", "공포일자", "제개정구분명"))
+                or "폐지" in row["제개정구분명"]):
+            raise
+        # ID returns the latest revision. Accept it only for the exact listed
+        # issuance. An alternate failure cannot establish a negative cache entry.
+        for attempt in range(2):
+            try:
+                raw = live_detail(ordinance_id, on_request_attempt=on_request_attempt, max_retries=0)
+                break
+            except (NoResultError, requests.RequestException, ElementTree.ParseError) as alternate:
+                response = getattr(alternate, "response", None)
+                if isinstance(exc, IncompleteSourceXML):
+                    if (attempt == 0 and response is None and isinstance(alternate, requests.RequestException)
+                            and can_check_alternate(alternate)):
+                        continue
+                    if (response is not None and response.status_code == 200
+                            and hashlib.sha256(response.content).hexdigest() == exc.sha256):
+                        raise PendingXML(mst, response.content) from alternate
+                raise RuntimeError(f"Unconfirmed ordinance ID={ordinance_id} MST={mst}") from alternate
+        validate_recovery(row, raw, strict=True)
+        logger.warning("Checked ordinance MST=%s via ID=%s", mst, ordinance_id)
     if publication_entry and not cache.matches_detail(raw, ordinance_id, mst, publication_entry):
         raise RuntimeError(f"Ordinance detail does not match the listed issuance for MST={mst}")
     if retry_entry:
@@ -214,7 +208,7 @@ def get_ordinance_detail(
 
 def live_detail(
     ordinance_id: str, *, mst: str = "", on_request_attempt: Callable[[], None] | None = None,
-    retry_not_found: bool = False,
+    retry_not_found: bool = False, max_retries: int | None = None,
 ) -> bytes:
     """Probe the live source without reading or writing detail caches."""
     params = {"target": "ordin", "type": "XML"}
@@ -222,17 +216,15 @@ def live_detail(
         params["MST"] = str(mst)
     else:
         params["ID"] = str(ordinance_id)
-    resp = _request(
-        f"{LAW_API_BASE}/lawService.do",
-        params,
-        on_attempt=on_request_attempt,
-        timeout=DETAIL_REQUEST_TIMEOUT_SECONDS,
-        non_retry_statuses=() if retry_not_found else {404},
+    raw, root = read_xml(
+        lambda: _request(
+            f"{LAW_API_BASE}/lawService.do", params, on_attempt=on_request_attempt,
+            timeout=DETAIL_REQUEST_TIMEOUT_SECONDS, non_retry_statuses=() if retry_not_found else {404},
+            **({"max_retries": max_retries} if max_retries is not None else {}),
+        ),
+        f"ordinance XML ID={ordinance_id} MST={mst}", retries=0 if max_retries == 0 else 1,
     )
-    root = ElementTree.fromstring(resp.content)
-    _require_no_api_error(root, f"ordin detail ID={ordinance_id}")
-    root_text = "".join(root.itertext())
-    if root.tag == "Law" and "일치하는 자치법규가 없습니다" in root_text:
+    if no_match(root, "자치법규"):
         raise NoResultError(f"no ordinance detail for ID={ordinance_id} MST={mst}")
     actual_id = (root.findtext(".//자치법규ID") or "").strip()
     actual_serial = (root.findtext(".//자치법규일련번호") or "").strip()
@@ -244,16 +236,23 @@ def live_detail(
         raise RuntimeError(
             f"ordin detail ID={ordinance_id} returned invalid 자치법규ID={actual_id or '<missing>'}"
         )
-    return resp.content
+    if root.tag not in cache.DETAIL_ROOTS:
+        raise RuntimeError(f"Unexpected ordinance detail for ID={ordinance_id} MST={mst}")
+    return raw
 
 
-def validate_recovery(entry: dict, raw: bytes) -> None:
+def validate_recovery(entry: dict, raw: bytes, *, strict: bool = False) -> None:
     detail = parse_ordinance_xml(raw)
     metadata = detail["metadata"]
     if any(not entry.get(k) or metadata[k] != entry[k] for k in ("자치법규ID", "자치법규일련번호", "공포일자")):
         raise RuntimeError("Ordinance detail does not match the history listing")
     if (entry.get("제개정구분명") == "폐지") != (metadata["제개정구분"] == "폐지"):
         raise RuntimeError("Ordinance repeal status does not match the listing")
+    if strict:
+        fields = ("자치법규명", "지자체기관명", "자치법규종류", "공포번호", "시행일자")
+        if (metadata["제개정구분"] != entry["제개정구분명"]
+                or any(entry.get(k) and metadata[k] != entry[k].strip() for k in fields)):
+            raise RuntimeError(f"Ordinance detail disagrees with listing for MST={entry['자치법규일련번호']}")
     _require_body(detail)
 
 

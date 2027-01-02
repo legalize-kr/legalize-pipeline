@@ -14,6 +14,7 @@ from pathlib import Path
 from xml.etree import ElementTree
 
 from core.atomic_io import atomic_write_bytes, atomic_write_text
+from core.source_xml import require_success
 
 from .config import ORDINANCE_CACHE_DIR
 from .converter import parse_ordinance_xml
@@ -23,6 +24,7 @@ HISTORY_DIR = CACHE_DIR / "history"
 HISTORY_LIST_PATH = CACHE_DIR / "ordinance_history_entries.json"
 _NO_RESULT_SERIALS_FILENAME = "_no_result_serials.txt"
 _no_result_lock = threading.Lock()
+DETAIL_ROOTS = {"LawService", "OrdinanceService", "자치법규"}
 
 
 def detail_path(cache_key: str, *, historical: bool = False) -> Path:
@@ -35,7 +37,10 @@ def detail_path(cache_key: str, *, historical: bool = False) -> Path:
 def _detail_revision(raw: bytes) -> tuple[str, str, str, str, bool]:
     try:
         root = ElementTree.fromstring(raw)
-    except ElementTree.ParseError:
+        require_success(root, "ordinance cache")
+    except (ElementTree.ParseError, LookupError, ValueError, RuntimeError):
+        return "", "", "", "", False
+    if root.tag not in DETAIL_ROOTS:
         return "", "", "", "", False
     kind = root.findtext(".//제개정정보") or root.findtext(".//제개정구분명") or root.findtext(".//제개정구분")
     return (

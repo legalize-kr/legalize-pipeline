@@ -10,7 +10,12 @@ def atomic_write_bytes(path: Path, content: bytes) -> None:
     fd, tmp = tempfile.mkstemp(dir=path.parent, suffix=".tmp")
     fd_closed = False
     try:
-        os.write(fd, content)
+        remaining = memoryview(content)
+        while remaining:
+            count = os.write(fd, remaining)
+            if not count:
+                raise OSError("No progress writing temporary file")
+            remaining = remaining[count:]
         os.close(fd)
         fd_closed = True
         os.replace(tmp, path)

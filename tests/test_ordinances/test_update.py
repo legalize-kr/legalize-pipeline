@@ -33,7 +33,7 @@ def test_run_fetches_then_imports(tmp_path, monkeypatch):
             {"자치법규ID": "1", "자치법규일련번호": "current", "자치법규명": "현재 조례", "공포일자": "20260101"},
         ],
     )
-    monkeypatch.setattr(update, "fetch_details", lambda entries, workers, limit=None, refresh_cached=False: calls.append(("details", entries, workers, limit, refresh_cached)) or Counter())
+    monkeypatch.setattr(update, "fetch_details", lambda entries, workers, limit=None, refresh_cached=False, **kwargs: calls.append(("details", entries, workers, limit, refresh_cached)) or Counter())
     monkeypatch.setattr(update, "_committed_metadata", lambda repo, **kw: (set(), set()))
     monkeypatch.setattr(
         update,
@@ -79,7 +79,7 @@ def test_run_imports_only_uncommitted_serials_for_existing_identity(tmp_path, mo
             {"자치법규ID": "1", "자치법규일련번호": "new", "자치법규명": "현재 조례", "공포일자": "20260102"},
         ],
     )
-    monkeypatch.setattr(update, "fetch_details", lambda entries, workers, limit=None, refresh_cached=False: Counter())
+    monkeypatch.setattr(update, "fetch_details", lambda entries, workers, limit=None, refresh_cached=False, **kwargs: Counter())
     monkeypatch.setattr(update, "_committed_metadata", lambda repo, **kw: ({"already"}, {"1": ("2025-12-31", 1)}))
     monkeypatch.setattr(
         update,
@@ -388,6 +388,7 @@ def test_reference_flag_change_between_list_requests_keeps_one_issuance(tmp_path
     {"자치법규ID": "2000112"}, {"공포일자": "20261001"}, {"참조데이터구분": "1", "제개정구분명": "폐지"},
 ])
 def test_conflicting_serial_aborts_before_fetch(tmp_path, monkeypatch, change):
+    monkeypatch.setattr("core.inventory.time.sleep", lambda _: None)
     repo = _prepare_update(tmp_path, monkeypatch)
     row = {"자치법규ID": "2000111", "자치법규일련번호": "12345", "공포일자": "20210930"}
     monkeypatch.setattr(update, "fetch_all_current", lambda *a, history, **kw: [row | change] if history else [row])

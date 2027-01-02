@@ -259,3 +259,49 @@ def test_detail_maintenance_does_not_write_cache(package, detail_name, monkeypat
 
     assert len(responses_lib.calls) == api.MAX_RETRIES + 1
     put_detail.assert_not_called()
+
+
+@responses_lib.activate
+def test_persistent_rate_limit_has_no_final_sleep_or_query_in_error(monkeypatch, caplog):
+    sleep = MagicMock()
+    monkeypatch.setattr("core.http.time.sleep", sleep)
+    responses_lib.add(responses_lib.GET, TEST_URL, status=429, headers={"Retry-After": "12"})
+    with pytest.raises(HTTPError, match="429") as error:
+        make_request(TEST_URL, {"query": "private-query"}, throttle=_throttle(),
+                     api_key="private-key", max_retries=1, backoff_base=0)
+    sleep.assert_called_once_with(12)
+    assert error.value.response.status_code == 429
+    assert "private" not in str(error.value) + caplog.text
+
+
+@responses_lib.activate
+def test_connection_errors_are_redacted_between_attempts_and_at_exhaustion(monkeypatch, caplog):
+    monkeypatch.setattr("core.http.time.sleep", lambda _: None)
+    responses_lib.add(responses_lib.GET, TEST_URL, body=ConnectionError("failed /law?OC=private-key"))
+    with pytest.raises(ConnectionError) as error:
+        make_request(TEST_URL, {}, throttle=_throttle(), api_key="private-key", max_retries=1)
+    assert "private-key" not in str(error.value) + caplog.text and len(responses_lib.calls) == 2
+
+
+@responses_lib.activate
+def test_retry_log_identifies_the_request_without_the_query(monkeypatch, caplog):
+    monkeypatch.setattr("core.http.time.sleep", lambda _: None)
+    params = {"target": "ordin", "MST": "123", "ID": "456", "LID": "789", "page": "2",
+              "query": "private title", "LM": "private title", "type": "XML"}
+    responses_lib.add(responses_lib.GET, TEST_URL, body=ConnectionError("failed"))
+    responses_lib.add(responses_lib.GET, TEST_URL, body=b"<x/>")
+    make_request(TEST_URL, params, throttle=_throttle(), api_key="private-key")
+    assert all(f"{k}={params[k]}" in caplog.text for k in ("target", "MST", "ID", "LID", "page"))
+    assert "private" not in caplog.text and "OC" not in params
+
+
+@pytest.mark.parametrize(("initial", "retry_timeout"), [(30, (30, 60)), (120, 120)])
+def test_retry_slow_responses_without_lengthening_connect_timeout(monkeypatch, initial, retry_timeout):
+    from requests.exceptions import ReadTimeout
+
+    response = MagicMock(status_code=200, content=b"<root/>")
+    get = MagicMock(side_effect=[ReadTimeout(), ReadTimeout(), response])
+    monkeypatch.setattr("core.http.requests.get", get)
+    monkeypatch.setattr("core.http.time.sleep", lambda _: None)
+    make_request(TEST_URL, {"type": "XML"}, throttle=_throttle(), api_key="test", timeout=initial, max_retries=2)
+    assert [call.kwargs["timeout"] for call in get.call_args_list] == [initial, retry_timeout, retry_timeout]

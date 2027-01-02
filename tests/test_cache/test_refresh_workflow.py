@@ -7,6 +7,7 @@ import sys
 from datetime import datetime
 from functools import partial
 from pathlib import Path
+from zoneinfo import ZoneInfo
 from unittest.mock import patch
 
 import pytest
@@ -99,13 +100,13 @@ def test_report_only_marks_actual_fetch_failures(tmp_path, outcome, fetch):
     assert 'before continue-on-error' in report
 
 
-@pytest.mark.parametrize("corpus", ["precedents", "admrules", "ordinances"])
+@pytest.mark.parametrize("corpus", ["laws", "precedents", "admrules", "ordinances"])
 def test_fetch_cli_signals_exhaustion_before_any_requests(tmp_path, monkeypatch, corpus):
     output = tmp_path / "output"
     monkeypatch.setenv("GITHUB_OUTPUT", str(output))
     monkeypatch.setattr(quota_budget, "ensure_headroom", partial(quota_budget.ensure_headroom, daily_budget=100))
     monkeypatch.setattr(quota_budget, "today_key", lambda: "2027-01-01")
-    monkeypatch.setattr(quota_budget, "time", lambda: datetime(2027, 1, 1, 16, 11).timestamp())
+    monkeypatch.setattr(quota_budget, "time", lambda: datetime(2027, 1, 1, 16, 11, tzinfo=ZoneInfo('Asia/Seoul')).timestamp())
     quota_budget.record_requests(70, corpus="earlier")
     module = f"{corpus}.fetch_cache"
     monkeypatch.setattr(sys, "argv", [module])
@@ -116,7 +117,7 @@ def test_fetch_cli_signals_exhaustion_before_any_requests(tmp_path, monkeypatch,
     ):
         runpy.run_module(module, run_name="__main__")
     get.assert_not_called()
-    assert output.read_text() == f"quota_reset={int(datetime(2027, 1, 2).timestamp())}\n"
+    assert output.read_text() == f"quota_reset={int(datetime(2027, 1, 2, tzinfo=ZoneInfo('Asia/Seoul')).timestamp())}\n"
 
 
 @pytest.mark.parametrize("remaining", [0, 1, 14400, 28115, 28800])
@@ -126,7 +127,7 @@ def test_quota_wait_uses_the_same_deadline_in_both_steps(remaining):
     elapsed = 0
     for step in steps:
         assert step["if"] == step["env"]["RESET_AT"]
-        for name in ("admrules", "precedents", "ordinances"):
+        for name in ("laws", "admrules", "precedents", "ordinances"):
             assert f"steps.fetch_{name}.outputs.quota_reset" in step["if"]
         result = subprocess.run(
             ["bash", "-e", "-c", 'function date() { echo "$NOW"; }\n'
@@ -142,7 +143,7 @@ def test_quota_wait_uses_the_same_deadline_in_both_steps(remaining):
     assert elapsed == remaining
 
 
-@pytest.mark.parametrize("corpus", ["precedents", "admrules", "ordinances"])
+@pytest.mark.parametrize("corpus", ["laws", "precedents", "admrules", "ordinances"])
 @pytest.mark.parametrize("retry,other_error", [("success", False), ("success", True), ("failure", False),
                                                ("skipped", False), ("cancelled", False)])
 def test_only_a_successful_retry_clears_its_own_failure(tmp_path, corpus, retry, other_error):
@@ -160,7 +161,8 @@ def test_only_a_successful_retry_clears_its_own_failure(tmp_path, corpus, retry,
     assert report["env"]["RETRY_" + corpus.upper()] == "${{ steps.retry_" + corpus + ".outcome }}"
     script = report["run"]
     for name in ("laws", "precedents", "admrules", "ordinances"):
-        failed = name == corpus or (name == "laws" and other_error)
+        other = "precedents" if corpus == "laws" else "laws"
+        failed = name == corpus or (name == other and other_error)
         script = script.replace("${{ steps.fetch_" + name + ".outcome }}", "failure" if failed else "success")
     summary = tmp_path / "summary"
     result = subprocess.run(
@@ -169,3 +171,14 @@ def test_only_a_successful_retry_clears_its_own_failure(tmp_path, corpus, retry,
     )
     assert result.returncode == int(retry != "success" or other_error)
     assert f"- {corpus}: {retry}" in summary.read_text().split("Fetch outcomes after quota reset:")[1]
+
+
+def test_failed_collection_cannot_advance_the_file_count_baseline():
+    steps = refresh_steps()
+    names = [s.get("name") for s in steps]
+    report = names.index("Report cache fetch failures")
+    gate = names.index("File-count regression gate")
+    save = names.index("Save the verified cache baseline")
+    assert max(i for i, step in enumerate(steps) if step.get("id", "").startswith("retry_")) < gate < report < save
+    assert "--check-only" in steps[gate]["run"] and ".cache-baseline.json" in steps[save]["run"]
+    assert "if" not in steps[save] and "continue-on-error" not in steps[report]

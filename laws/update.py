@@ -25,16 +25,19 @@ from core.inventory import initial_history_only
 
 from . import cache
 from .api_client import (
+    cached_law_root,
+    collect_laws,
     fetch_history_inventory,
     get_law_detail,
     get_law_history,
     normalize_history_law_name,
     retain_history_entry,
     search_laws,
+    validate_issuance,
 )
 from .audit_history_vs_git import DEFAULT_RECENT_DAYS, audit as audit_history_vs_git
 from .checkpoint import get_last_update, get_processed_msts, mark_processed, set_last_update
-from .config import KR_DIR, LAW_API_KEY
+from .config import DAILY_START, KR_DIR, LAW_API_KEY
 from .converter import (
     entry_sort_key,
     format_date,
@@ -48,8 +51,6 @@ from .git_engine import commit_law
 from .import_laws import RebuildRequired, build_commit_msg, require_monotonic_revision
 
 logger = logging.getLogger(__name__)
-# The daily law workflow was introduced in 6f4bea6.
-DAILY_START = "20260401"
 
 
 def _markdown_frontmatter(md_file) -> dict | None:
@@ -222,33 +223,8 @@ def _listed_detail(listed: dict, *, live: bool) -> dict:
     """Check an issuance against lsHistory before sorting or caching it."""
     mst = listed["법령일련번호"]
     detail = get_law_detail(mst, live=live)
-    meta = detail["metadata"]
-    if (not meta.get("법령ID") or meta["공포일자"] != listed["공포일자"]
-            or normalize_history_law_name(meta["법령명한글"]) != normalize_history_law_name(listed["법령명한글"])):
-        raise RuntimeError(f"Law detail does not match the listed issuance for MST={mst}")
-    if "," not in listed["법령구분"] and "," not in listed["공포번호"]:
-        if (meta["법령구분"] != listed["법령구분"] or not meta["공포번호"]
-                or meta["공포번호"].lstrip("0") != listed["공포번호"].lstrip("0")):
-            raise RuntimeError(f"Law detail does not match the listed issuance for MST={mst}")
-        return detail
-
-    # Match the full set of ministry/number pairs, then sort by the XML primary.
-    basic = ElementTree.fromstring(detail["raw_xml"]).find("기본정보")
-    kinds = [kind.strip() for kind in listed["법령구분"].split(",")]
-    numbers = [number.strip() for number in listed["공포번호"].split(",")]
-    if kinds[-1] == numbers[-1] == "":
-        # lsHistory can leave one empty joint slot after a single issuer.
-        kinds.pop()
-        numbers.pop()
-    if basic is not None and len(kinds) == len(numbers) and all(kinds):
-        pairs = [(basic.findtext("법종구분", ""), basic.findtext("공포번호", ""))]
-        pairs.extend((order.findtext("공동부령구분", ""), order.findtext("공포번호", ""))
-                     for order in basic.findall("공동부령정보/공동부령"))
-        if (pairs[0] == (detail["metadata"]["법령구분"], detail["metadata"]["공포번호"])
-                and all(n.isdecimal() for n in numbers) and all(n.isdecimal() for _, n in pairs)
-                and sorted((k, int(n)) for k, n in zip(kinds, numbers)) == sorted((k, int(n)) for k, n in pairs)):
-            return detail
-    raise RuntimeError(f"Joint order does not match the listed issuance for MST={mst}")
+    validate_issuance(listed, detail)
+    return detail
 
 
 def _publication_blob(detail: dict, listed: dict) -> str:
@@ -281,7 +257,9 @@ def _restore_recent_cache(recent: dict[str, dict], since: str) -> set[str]:
             continue
         listed = recent[mst]
         cached_blob = None
-        if cache.get_detail(mst):
+        # An ordinary cache read may repair malformed XML. A published revision
+        # must first reproduce the Git blob even when its cache is unreadable.
+        if (cached := cache.get_detail(mst)) and cached_law_root(mst, cached) is not None:
             try:
                 cached_blob = _publication_blob(_listed_detail(listed, live=False), listed)
             except (ElementTree.ParseError, ValueError, RuntimeError):
@@ -335,25 +313,7 @@ def update(
 
     logger.info(f"Searching amendments from {since} to {today}")
 
-    # Collect all search results with their MSTs.
-    # Bounded-iteration invariant: abort if pagination exceeds max_pages to
-    # catch pagination regressions loudly (mirror of fetch_cache.py's invariant).
-    all_laws: list[dict] = []
-    page = 1
-    while True:
-        result = search_laws(query="", page=page, display=100, date_from=since, date_to=today)
-        all_laws.extend(result["laws"])
-        if page * 100 >= result["totalCnt"]:
-            break
-        if page >= max_pages:
-            raise RuntimeError(
-                f"laws.update pagination exceeded max_pages={max_pages} "
-                f"(totalCnt={result['totalCnt']}, collected={len(all_laws)}). "
-                f"Likely pagination regression, unexpected window size, or backfill — "
-                f"raise --max-pages explicitly if this is intentional."
-            )
-        page += 1
-
+    all_laws = collect_laws(search_laws, max_pages=max_pages, date_from=since, date_to=today)
     published = None
 
     def committed_msts():

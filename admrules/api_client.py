@@ -2,7 +2,6 @@
 
 import hashlib
 import logging
-import re
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import ContextVar
 from threading import Lock
@@ -13,6 +12,10 @@ import requests
 
 from core.http import make_request
 from core.quota_budget import record_requests
+from core.source_xml import (
+    RepeatedPageCheck, RepeatedSourceError, can_check_alternate, no_match, parse_xml, read_search, read_xml, require_success,
+    search_text, xml_error_page,
+)
 from core.throttle import Throttle
 
 from . import cache
@@ -64,50 +67,18 @@ class ListedDetailUnavailable(NoResultError):
     """Both serial attempts and the current rule ID explicitly returned no match."""
 
 
-class UpstreamXMLFailure(RuntimeError):
-    """The detail service returned the same XML parsing error page twice."""
-
-    def __init__(self, serial: str, page: bytes):
-        super().__init__(f"Repeated upstream XML parsing failure for admrule {serial}")
-        self.serial = serial
-        self.sha256 = hashlib.sha256(page).hexdigest()
-
-
-def _xml_error_page(content: bytes) -> bool:
-    try:
-        root = ElementTree.fromstring(content)
-    except (ElementTree.ParseError, LookupError, ValueError):
-        return False
-    ns = "{http://www.w3.org/1999/xhtml}"
-    body = root.find(ns + "body")
-    script = root.findtext(f"{ns}head/{ns}script") or ""
-    return (root.tag == ns + "html" and root.findtext(f"{ns}head/{ns}title") == "Error"
-            and body is not None and not len(body) and not (body.text or "").strip()
-            and re.fullmatch(r'\s*alert\("XML 파싱중 오류 발생"\);\s*history\.back\(\);\s*', script) is not None)
+class UpstreamXMLFailure(RepeatedSourceError):
+    description = "upstream XML parsing failure for admrule"
 
 
 def _request(url: str, params: dict) -> requests.Response:
-    attempts = 0
-    first_page = None
+    def identify(status: int, raw: bytes) -> UpstreamXMLFailure | None:
+        if status != 200 or not xml_error_page(raw):
+            return None
+        return UpstreamXMLFailure(params["ID"], raw)
 
-    def record_attempt() -> None:
-        nonlocal attempts
-        attempts += 1
-        _record_attempt()
-
-    def check_detail_error(error: requests.RequestException) -> bool:
-        nonlocal first_page
-        response = error.response
-        if response is not None and response.status_code == 200:
-            if attempts == 1 and _xml_error_page(response.content):
-                first_page = response.content
-            elif attempts == 2 and first_page and response.content == first_page:
-                if not params.get("ID"):
-                    return True  # A name lookup cannot identify a missing revision.
-                raise UpstreamXMLFailure(params["ID"], first_page) from error
-        return False
-
-    detail = url.endswith("/lawService.do")
+    # Only a serial lookup can identify the affected issuance.
+    detail = url.endswith("/lawService.do") and params.get("ID")
     return make_request(
         url,
         params,
@@ -115,84 +86,16 @@ def _request(url: str, params: dict) -> requests.Response:
         api_key=LAW_API_KEY,
         max_retries=MAX_RETRIES,
         backoff_base=BACKOFF_BASE_SECONDS,
-        non_retry_error=check_detail_error if detail else None,
-        on_attempt=record_attempt,
+        non_retry_error=RepeatedPageCheck(identify) if detail else None,
+        on_attempt=_record_attempt,
     )
 
 
-def _require_no_api_error(root: ElementTree.Element, context: str) -> None:
-    result = root.findtext("result")
-    if result and "실패" in result:
-        raise RuntimeError(f"API error ({context}): {result} - {root.findtext('msg', '')}")
-
-
 def _require_admrule_detail_root(root: ElementTree.Element, serial_no: str) -> None:
-    if root.tag == "Law" and len(root) == 0 and " ".join((root.text or "").split()) in {
-        "일치하는 행정규칙이 없습니다",
-        "일치하는 행정규칙이 없습니다.",
-        "일치하는 행정규칙이 없습니다. 행정규칙명을 확인하여 주십시오.",
-    }:
+    if no_match(root, "행정규칙"):
         raise NoResultError(f"no admrule detail for ID={serial_no}", {serial_no})
     if root.tag != "AdmRulService":
         raise RuntimeError(f"unexpected admrule detail root tag for ID={serial_no}: {root.tag}")
-
-
-def _search_root(content: bytes, query: str) -> ElementTree.Element:
-    try:
-        return ElementTree.fromstring(content)
-    except ElementTree.ParseError:
-        # The API sometimes echoes curly quotes as HTML entities in the keyword.
-        # Never unescape the rule names, links or CDATA in the result rows.
-        echoed = query.replace("\u2018", "&lsquo;").replace("\u2019", "&rsquo;")
-        keyword = f"<키워드>{echoed}</키워드>".encode()
-        if echoed == query or any(c in query for c in "<>&") or content.count(keyword) != 1:
-            raise
-        root = ElementTree.fromstring(content.replace(keyword, f"<키워드>{query}</키워드>".encode(), 1))
-        if root.findtext("키워드") != query:
-            raise
-        return root
-
-
-def _parse_xml(content: bytes, context: str, *, query: str | None = None) -> ElementTree.Element:
-    try:
-        return parse_detail(content) if query is None else _search_root(content, query)
-    except (ElementTree.ParseError, LookupError, ValueError) as exc:
-        # Expat can raise LookupError or ValueError for unsupported encodings.
-        prefix = content[:128].lstrip().lower()
-        kind = "html" if prefix.startswith((b"<html", b"<!doctype html")) else "xml" if prefix.startswith(b"<") else "other"
-        logger.warning("Malformed admrule XML %s position=%s bytes=%d sha256=%s format=%s code=%s",
-                       context, getattr(exc, "position", None), len(content), hashlib.sha256(content).hexdigest(),
-                       kind, getattr(exc, "code", type(exc).__name__))
-        if isinstance(exc, ElementTree.ParseError):
-            raise
-        raise ElementTree.ParseError(f"Invalid XML encoding for {context}") from exc
-
-
-def _search_response(params: dict) -> ElementTree.Element:
-    context = f"{params['target']} page={params['page']} nw={params.get('nw', '')}"
-    for retry in (False, True):
-        resp = _request(f"{LAW_API_BASE}/lawSearch.do", params)
-        if getattr(resp, "status_code", 200) != 200:
-            raise RuntimeError(f"Unexpected HTTP status for {context}: {resp.status_code}")
-        try:
-            return _parse_xml(resp.content, context, query=params["query"])
-        except ElementTree.ParseError:
-            if retry:
-                raise
-            sleep(BACKOFF_BASE_SECONDS)
-
-
-def _search_field(item: ElementTree.Element, name: str, page: int) -> str:
-    node = item.find(name)
-    if node is None:
-        return ""
-    if not len(node):
-        return node.text or ""
-    # A search hit can split even a zero-padded issue number into several text nodes.
-    if any(child.tag != "strong" or child.attrib != {"class": "tbl_tx_type"} or len(child) or not child.text
-           for child in node):
-        raise RuntimeError(f"Unexpected markup in admrule search page {page} field {name}")
-    return "".join(node.itertext())
 
 
 def search_admrules(
@@ -225,23 +128,16 @@ def search_admrules(
     if date_range:
         params["prmlYd"] = date_range
 
-    root = _search_response(params)
-    _require_no_api_error(root, f"admrul search page {page}")
-
-    if root.tag != "AdmRulSearch" or root.findtext("totalCnt") is None:
-        raise RuntimeError(f"Unexpected admrule search response: {root.tag}")
-    if int(root.findtext("page", "0")) != page:
-        raise RuntimeError(f"Unexpected admrule search page: requested={page}")
-
+    _, root = read_search(lambda: _request(f"{LAW_API_BASE}/lawSearch.do", params), params)
     fields = (
         "행정규칙일련번호", "행정규칙명", "행정규칙종류", "발령일자", "발령번호", "소관부처명",
         "현행연혁구분", "제개정구분코드", "제개정구분명", "행정규칙ID", "행정규칙상세링크", "시행일자", "생성일자",
     )
-    admrules = [{name: _search_field(item, name, page) for name in fields} for item in root.findall(".//admrul")]
+    admrules = [{name: search_text(item.find(name), page) for name in fields} for item in root.findall(".//admrul")]
 
     return {
-        "totalCnt": int(root.findtext("totalCnt", "0")),
-        "page": int(root.findtext("page", "1")),
+        "totalCnt": int(root.findtext("totalCnt")),
+        "page": page,
         "admrules": admrules,
     }
 
@@ -257,8 +153,8 @@ def _matches_issuance(root: ElementTree.Element, listing: dict) -> bool:
         # Joint issuances list parallel arrays. The detail reports the first pair.
         if len(numbers) != len(agencies) or not all(numbers + agencies):
             return False
-        if agencies[0] != root.findtext(".//소관부처명", "").strip():
-            return False
+    if agencies[0] and agencies[0] != root.findtext(".//소관부처명", "").strip():
+        return False
     return not listing.get("발령번호") or numbers[0] == root.findtext(".//발령번호", "").strip()
 
 
@@ -284,13 +180,16 @@ def _listed_current_detail(serial_no: str, listing: dict | None, *, no_match: bo
     return raw
 
 
-def _cached_detail_root(serial_no: str, raw: bytes) -> ElementTree.Element | None:
+def _cached_detail_root(serial_no: str, raw: bytes, listing: dict | None = None) -> ElementTree.Element | None:
     try:
-        root = _parse_xml(raw, f"cache ID={serial_no}")
-    except ElementTree.ParseError:
+        root = parse_xml(raw, f"admrule XML cache ID={serial_no}", parse_detail)
+        require_success(root, f"admrule cache ID={serial_no}")
+    except (ElementTree.ParseError, RuntimeError):
         return None
     serial = root.findtext(".//행정규칙일련번호") or root.findtext(".//ID")
-    if root.tag != "AdmRulService" or serial != serial_no:
+    expected = (listing or {}).get("행정규칙ID")
+    if (root.tag != "AdmRulService" or serial != serial_no
+            or expected and root.findtext(".//행정규칙ID") != expected):
         logger.warning("Invalid cached admrule detail ID=%s sha256=%s", serial_no, hashlib.sha256(raw).hexdigest())
         return None
     return root
@@ -300,7 +199,7 @@ def get_admrule_detail(serial_no: str | int, *, refresh: bool = False, listing: 
     """Fetch raw administrative rule detail XML by 행정규칙일련번호."""
     serial_no = str(serial_no)
     cached = cache.get_detail(serial_no)
-    cached_root = _cached_detail_root(serial_no, cached) if cached is not None else None
+    cached_root = _cached_detail_root(serial_no, cached, listing) if cached is not None else None
     if cached_root is not None and not refresh:
         return cached
 
@@ -311,9 +210,10 @@ def get_admrule_detail(serial_no: str | int, *, refresh: bool = False, listing: 
         expected_id = listing.get("행정규칙ID")
     try:
         raw = _live_detail(serial_no, expected_id=expected_id)
-    except ElementTree.ParseError:
-        # Both serial responses were malformed. Only an independently verified
-        # current listing can recover without editing the failed XML.
+    except (ElementTree.ParseError, UpstreamXMLFailure, requests.RequestException) as exc:
+        # Only a confirmed current issuance can recover an unusable serial lookup.
+        if isinstance(exc, requests.RequestException) and not can_check_alternate(exc):
+            raise
         if not listing or listing.get("현행연혁구분") != "현행":
             raise
         raw = _listed_current_detail(serial_no, listing)
@@ -347,7 +247,7 @@ def get_admrule_detail(serial_no: str | int, *, refresh: bool = False, listing: 
                 or listing is not None and any(listing.get(key) != root.findtext(".//" + key) for key in fields)):
             raise SourceChanged(f"Invalid detail with NUL annex titles for ID={serial_no}")
         logger.info("Verified admrule %s with NUL-only annex titles; preserving original XML", serial_no)
-    if damaged or (cached_root is not None and expected_id and cached_root.findtext(".//행정규칙ID") != expected_id):
+    if damaged:
         cache.preserve_superseded(serial_no, cached)
     cache.put_detail(serial_no, raw)
     return raw
@@ -365,13 +265,12 @@ def _detail_response(key: str, value: str) -> tuple[bytes, ElementTree.Element]:
 
 
 def _read_detail(key: str, value: str) -> tuple[bytes, ElementTree.Element]:
-    resp = _request(f"{LAW_API_BASE}/lawService.do", {"target": "admrul", key: value, "type": "XML"})
-    if getattr(resp, "status_code", 200) != 200:
-        raise RuntimeError(f"Unexpected HTTP status for admrule detail {key}={value}: {resp.status_code}")
-    root = _parse_xml(resp.content, f"{key}={value}")
-    _require_no_api_error(root, f"admrul detail {key}={value}")
+    raw, root = read_xml(
+        lambda: _request(f"{LAW_API_BASE}/lawService.do", {"target": "admrul", key: value, "type": "XML"}),
+        f"admrule XML {key}={value}", parser=parse_detail, retries=0,
+    )
     _require_admrule_detail_root(root, value)
-    return resp.content, root
+    return raw, root
 
 
 def current_detail_by_id(identity: str) -> bytes | None:
@@ -414,13 +313,12 @@ def search_old_and_new(
     if knd:
         params["knd"] = str(knd)
 
-    root = _search_response(params)
-    _require_no_api_error(root, f"admrulOldAndNew search page {page}")
+    _, root = read_search(lambda: _request(f"{LAW_API_BASE}/lawSearch.do", params), params)
     return {
-        "totalCnt": int(root.findtext("totalCnt", "0")),
-        "page": int(root.findtext("page", "1")),
+        "totalCnt": int(root.findtext("totalCnt")),
+        "page": page,
         "items": [
-            {child.tag: (child.text or "") for child in item}
-            for item in root.findall(".//admrulOldAndNew")
+            {child.tag: search_text(child, page) for child in item}
+            for item in root if item.tag in {"oldAndNew", "admrulOldAndNew"}
         ],
     }

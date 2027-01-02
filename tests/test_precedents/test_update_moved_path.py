@@ -70,7 +70,6 @@ def repo(tmp_path, monkeypatch, source):
     monkeypatch.setattr(update_mod.cache, "PREC_CACHE_DIR", tmp_path / "cache")
     monkeypatch.setattr(update_mod, "_collect_recent_ids", lambda days: [])
     monkeypatch.setattr(update_mod, "ensure_headroom", lambda **kwargs: None)
-    monkeypatch.setattr(update_mod, "record_requests", lambda *args, **kwargs: None)
     return repo
 
 

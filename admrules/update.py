@@ -75,6 +75,7 @@ def _publish_incremental(repo: Path, serials: list[str], selection: dict) -> dic
             git("worktree", "remove", "--force", str(candidate))
 
 
+@fetch_cache.guard_requests
 @retry_source_change
 def run(
     *,

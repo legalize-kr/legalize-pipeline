@@ -21,8 +21,8 @@ from pathlib import Path
 
 from core.atomic_io import atomic_write_text
 from core.github_actions import report_revision_coverage
-from core.inventory import scheduled_rechecks
-from core.quota_budget import ensure_headroom, record_requests
+from core.inventory import InventoryChanged, retry_inventory, scheduled_rechecks
+from core.quota_budget import DailyQuotaExhausted, ensure_headroom
 
 from . import cache
 from .api_client import NoResultError, get_precedent_detail, search_precedents
@@ -207,10 +207,13 @@ def _resolve_output_path(
 def _fetch_detail(prec_id: str, refresh: bool) -> tuple[bytes | None, Exception | None]:
     try:
         return get_precedent_detail(prec_id, refresh=refresh), None
+    except DailyQuotaExhausted:
+        raise
     except Exception as exc:
         return None, exc
 
 
+@retry_inventory
 def _collect_recent_ids(days: int) -> list[dict]:
     """Search API for precedents with 선고일자 in the last N days."""
     if days < 0:
@@ -221,28 +224,30 @@ def _collect_recent_ids(days: int) -> list[dict]:
     all_precs: list[dict] = []
     seen: set[str] = set()
     page = 1
-    fetched_count = 0
+    total = None
 
     while True:
         result = search_precedents(
             query="", page=page, display=500, sort="ddes",
             date_range=date_range,
         )
-        total = result["totalCnt"]
+        if total is None:
+            total = result["totalCnt"]
         batch = result["precedents"]
-        fetched_count += len(batch)
-
+        # A date query may return fewer than the requested 500 per page.
+        if (result["totalCnt"] != total or result.get("page", page) != page
+                or len(all_precs) + len(batch) > total or (not batch and len(all_precs) < total)):
+            raise InventoryChanged(f"Incomplete recent precedent inventory on page {page}")
         for prec in batch:
             prec_id = prec.get("판례일련번호", "")
-            if prec_id and prec_id not in seen:
-                seen.add(prec_id)
-                item = dict(prec)
-                item["_source"] = "date"
-                all_precs.append(item)
+            if not prec_id.isdecimal() or prec_id in seen:
+                raise InventoryChanged(f"Invalid or duplicate precedent ID on page {page}")
+            seen.add(prec_id)
+            all_precs.append({**prec, "_source": "date"})
 
         logger.info(f"Search page {page}: {len(all_precs)}/{total}")
 
-        if fetched_count >= total or not batch:
+        if len(all_precs) == total:
             break
         page += 1
 
@@ -482,8 +487,6 @@ def run(
         "errors": errors,
         "no_result": no_result,
     }
-    if check_full_list and expected_requests:
-        record_requests(expected_requests, corpus="precedents")
     if restored and not dry_run:
         cache.clear_no_result_ids(restored)
     if check_full_list and not dry_run:

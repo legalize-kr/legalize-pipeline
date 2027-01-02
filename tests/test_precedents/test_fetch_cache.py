@@ -19,7 +19,6 @@ def patch_prec_cache_dir(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(prec_cache, "PREC_CACHE_DIR", prec_dir)
     monkeypatch.setattr(fetch_cache_mod, "PREC_CACHE_DIR", prec_dir)
     monkeypatch.setattr(fetch_cache_mod, "_IDS_PATH", prec_dir / "precedent_ids.json")
-    monkeypatch.setattr(fetch_cache_mod, "record_requests", lambda *args, **kwargs: None)
     monkeypatch.setattr(fetch_cache_mod, "ensure_headroom", lambda *args, **kwargs: None)
 
 
@@ -61,18 +60,20 @@ def test_fetch_all_ids_saves_file(tmp_path: Path):
     _make_search_result(["2"], 3, 2), _make_search_result(["2"], 2, 1),
     _make_search_result([""], 2, 2),
 ])
-def test_partial_or_inconsistent_list_cannot_replace_inventory(last):
+def test_partial_or_inconsistent_list_cannot_replace_inventory(last, monkeypatch):
+    monkeypatch.setattr("time.sleep", lambda _: None)
     fetch_cache_mod._IDS_PATH.write_text("previous")
     pages = [_make_search_result(["1"], 2), last]
-    with patch("precedents.fetch_cache.search_precedents", side_effect=pages):
+    with patch("precedents.fetch_cache.search_precedents", side_effect=pages * 3) as requests:
         with pytest.raises(RuntimeError, match="precedent"):
             fetch_cache_mod.fetch_all_ids(display=1)
+    assert requests.call_count == 6
     assert fetch_cache_mod._IDS_PATH.read_text() == "previous"
 
 
 def test_fetch_detail_task_skip_cached(tmp_path: Path):
     """_fetch_detail_task increments cached counter when already cached."""
-    prec_cache.put_detail("123456", b"<prec/>")
+    prec_cache.put_detail("123456", (Path(__file__).parents[1] / "fixtures/prec_detail_response.xml").read_bytes())
     counter = Counter()
 
     with patch("precedents.fetch_cache.get_precedent_detail") as mock_api:
@@ -213,11 +214,9 @@ def test_main_refresh_and_recheck_budget_and_clear(monkeypatch):
     prec_cache.add_no_result_id("103")
 
     budgets = []
-    recorded = []
     calls = []
 
     monkeypatch.setattr(fetch_cache_mod, "ensure_headroom", lambda **kw: budgets.append(kw["expected_requests"]))
-    monkeypatch.setattr(fetch_cache_mod, "record_requests", lambda count, **kw: recorded.append(count))
 
     def api_stub(prec_id, *, refresh=False):
         calls.append((prec_id, refresh))
@@ -235,6 +234,5 @@ def test_main_refresh_and_recheck_budget_and_clear(monkeypatch):
     fetch_cache_mod.main()
 
     assert budgets == [3]
-    assert recorded == [3]
     assert sorted(calls) == [("101", True), ("102", True), ("103", True)]
     assert prec_cache.load_no_result_ids() == {"103"}

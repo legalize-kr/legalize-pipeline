@@ -12,7 +12,7 @@ from core.counter import Counter
 def test_fetch_all_current_pages_until_total(monkeypatch):
     calls = []
 
-    def fake_search_ordinances(page, display, org, sborg, date_range, nw):
+    def fake_search_ordinances(page, display, org, sborg, date_range, nw, check_quota):
         calls.append((page, display, org, sborg, date_range, nw))
         return {"totalCnt": 101, "ordinances": [{"자치법규ID": str(page), "자치법규종류": "조례"}]}
 
@@ -27,7 +27,7 @@ def test_fetch_all_current_pages_until_total(monkeypatch):
 def test_fetch_all_current_can_request_history(monkeypatch):
     calls = []
 
-    def fake_search_ordinances(page, display, org, sborg, date_range, nw):
+    def fake_search_ordinances(page, display, org, sborg, date_range, nw, check_quota):
         calls.append(nw)
         return {"totalCnt": 1, "ordinances": [{"자치법규ID": "1", "자치법규종류": "조례"}]}
 
@@ -41,7 +41,7 @@ def test_fetch_all_current_can_request_history(monkeypatch):
 def test_fetch_all_current_can_parallelize_full_history_pages(monkeypatch):
     calls = []
 
-    def fake_search_ordinances(page, display, org, sborg, date_range, nw):
+    def fake_search_ordinances(page, display, org, sborg, date_range, nw, check_quota):
         calls.append(page)
         return {"totalCnt": 1001, "ordinances": [{"자치법규ID": str(page), "자치법규종류": "조례"}]}
 
@@ -57,7 +57,7 @@ def test_fetch_all_current_can_parallelize_full_history_pages(monkeypatch):
 def test_fetch_all_current_ignores_stale_page_checkpoint(monkeypatch):
     calls = []
 
-    def fake_search_ordinances(page, display, org, sborg, date_range, nw):
+    def fake_search_ordinances(page, display, org, sborg, date_range, nw, check_quota):
         calls.append(page)
         return {"totalCnt": 1, "ordinances": [{"자치법규ID": "fresh", "자치법규종류": "조례"}]}
 
@@ -70,7 +70,7 @@ def test_fetch_all_current_ignores_stale_page_checkpoint(monkeypatch):
 
 
 def test_fetch_all_current_filters_date_range(monkeypatch):
-    def fake_search_ordinances(page, display, org, sborg, date_range, nw):
+    def fake_search_ordinances(page, display, org, sborg, date_range, nw, check_quota):
         return {
             "totalCnt": 1,
             "ordinances": [
@@ -91,6 +91,7 @@ def test_fetch_all_current_filters_date_range(monkeypatch):
     {"자치법규ID": ""}, {"자치법규일련번호": ""}, {"공포일자": ""}, {"자치법규종류": "unknown"},
 ])
 def test_complete_inventory_checks_rows_before_filtering(monkeypatch, invalid):
+    monkeypatch.setattr("core.inventory.time.sleep", lambda _: None)
     row = {"자치법규ID": "12", "자치법규일련번호": "345", "공포일자": "20260101",
            "자치법규종류": "조례", "제개정구분명": "일부개정"}
     monkeypatch.setattr(fetch_cache, "record_requests", lambda *args, **kwargs: None)
@@ -326,7 +327,7 @@ def test_missing_detail_entries_checks_serial_history_cache(monkeypatch):
 
     def fake_get(cache_key, **kwargs):
         calls.append((cache_key, kwargs))
-        raw = "<row><자치법규ID>1</자치법규ID><자치법규일련번호>cached</자치법규일련번호></row>"
+        raw = "<LawService><자치법규ID>1</자치법규ID><자치법규일련번호>cached</자치법규일련번호></LawService>"
         return raw.encode() if cache_key == "cached" else None
 
     monkeypatch.setattr(fetch_cache.cache, "get_detail", fake_get)
@@ -374,9 +375,9 @@ def test_main_exits_when_detail_fetch_has_errors(monkeypatch):
     monkeypatch.setattr(
         fetch_cache,
         "fetch_all_current",
-        lambda types, org="", sborg="", display=100, max_entries=None, history=False, list_workers=1, check_quota=False: [],
+        lambda types, **kwargs: [],
     )
-    monkeypatch.setattr(fetch_cache, "fetch_details", lambda entries, workers, limit: counter)
+    monkeypatch.setattr(fetch_cache, "fetch_details", lambda entries, workers, limit, check_quota, **kwargs: counter)
 
     with pytest.raises(SystemExit, match="ordinance detail fetch failed: errors=1"):
         fetch_cache.main()
@@ -394,12 +395,15 @@ def test_main_recovers_failed_details_after_batch(monkeypatch):
     monkeypatch.setattr(
         fetch_cache,
         "fetch_all_current",
-        lambda types, org="", sborg="", display=100, max_entries=None, history=False, list_workers=1, check_quota=False: [entry],
+        lambda types, **kwargs: [entry],
     )
     monkeypatch.setattr(fetch_cache, "missing_detail_entries", lambda entries, **kwargs: list(entries))
 
-    def fake_fetch_details(entries, workers, limit):
+    def fake_fetch_details(entries, workers, limit, check_quota, **kwargs):
+        assert not check_quota
         fetch_calls.append(list(entries))
+        if len(fetch_calls) == 1:
+            kwargs["failed_entries"].extend(entries)
         return failed if len(fetch_calls) == 1 else recovered
 
     monkeypatch.setattr(fetch_cache, "fetch_details", fake_fetch_details)
@@ -419,12 +423,15 @@ def test_main_exits_when_recovery_pass_still_has_errors(monkeypatch):
     monkeypatch.setattr(
         fetch_cache,
         "fetch_all_current",
-        lambda types, org="", sborg="", display=100, max_entries=None, history=False, list_workers=1, check_quota=False: [entry],
+        lambda types, **kwargs: [entry],
     )
     monkeypatch.setattr(fetch_cache, "missing_detail_entries", lambda entries, **kwargs: list(entries))
 
-    def fake_fetch_details(entries, workers, limit):
+    def fake_fetch_details(entries, workers, limit, check_quota, **kwargs):
+        assert not check_quota
         fetch_calls.append(list(entries))
+        if len(fetch_calls) == 1:
+            kwargs["failed_entries"].extend(entries)
         return failed
 
     monkeypatch.setattr(fetch_cache, "fetch_details", fake_fetch_details)
@@ -437,14 +444,15 @@ def test_main_exits_when_recovery_pass_still_has_errors(monkeypatch):
 
 def test_current_refresh_budgets_pages_and_only_missing_details(monkeypatch):
     budgets = []
-    entry = {"자치법규ID": "1", "자치법규일련번호": "1", "자치법규종류": "조례"}
-    monkeypatch.setattr(sys, "argv", ["ordinances.fetch_cache"])
+    entry = {"자치법규ID": "1", "자치법규일련번호": "1", "자치법규종류": "조례",
+             "공포일자": "20141114", "제개정구분명": "일부개정"}
+    monkeypatch.setattr(sys, "argv", ["ordinances.fetch_cache", "--display", "1"])
     monkeypatch.setattr(fetch_cache, "ensure_headroom", lambda expected_requests, corpus: budgets.append(expected_requests))
     monkeypatch.setattr(fetch_cache, "record_requests", lambda *args, **kwargs: None)
     monkeypatch.setattr(fetch_cache, "search_ordinances", lambda **kwargs: {
-        "totalCnt": 101, "ordinances": [entry] if kwargs["page"] == 1 else [],
+        "totalCnt": 2, "ordinances": [entry | {"참조데이터구분": str(kwargs["page"])}],
     })
-    raw = "<row><자치법규ID>1</자치법규ID><자치법규일련번호>1</자치법규일련번호></row>"
+    raw = "<LawService>" + "".join(f"<{k}>{v}</{k}>" for k, v in entry.items()) + "</LawService>"
     monkeypatch.setattr(fetch_cache.cache, "get_detail", lambda *args, **kwargs: raw.encode())
     monkeypatch.setattr(fetch_cache.cache, "load_no_result_serials", lambda: set())
     monkeypatch.setattr(fetch_cache, "fetch_details", lambda entries, **kwargs: Counter())

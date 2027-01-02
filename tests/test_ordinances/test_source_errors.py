@@ -42,6 +42,7 @@ def response(body, status=200):
 
 @pytest.fixture
 def batch(tmp_path, monkeypatch):
+    monkeypatch.setattr("time.sleep", lambda _: None)
     for name, value in {"CACHE_DIR": tmp_path, "HISTORY_DIR": tmp_path / "history",
                         "HISTORY_LIST_PATH": tmp_path / "history.json"}.items():
         monkeypatch.setattr(cache, name, value)
@@ -60,8 +61,9 @@ def batch(tmp_path, monkeypatch):
     def get(url, params, **kwargs):
         if url.endswith("lawSearch.do"):
             rows = history if params["nw"] == "2" else current
-            payload = "".join(detail(row).decode().replace("LawService", "ordin") for row in rows)
-            return response(f"<LawSearch><totalCnt>{len(rows)}</totalCnt><page>1</page>{payload}</LawSearch>".encode())
+            # The live list has flat metadata rows. Articles only appear in detail XML.
+            payload = "".join("<law>" + "".join(f"<{k}>{v}</{k}>" for k, v in row.items()) + "</law>" for row in rows)
+            return response(f"<OrdinSearch><totalCnt>{len(rows)}</totalCnt><page>1</page>{payload}</OrdinSearch>".encode())
         key = params.get("MST") or "ID:" + params["ID"]
         calls.append(key)
         body = replies[key]
@@ -320,6 +322,129 @@ def test_single_slot_retry_cannot_starve_new_work(batch):
 def test_changed_absence_after_error_does_not_create_permanent_skip(batch, second):
     run, _, _, replies, _ = batch
     replies["123456"] = [page(), second] * 2
+    with pytest.raises(SystemExit):
+        run()
+    assert not cache.load_unresolved() and not cache.load_no_result_serials()
+
+
+@pytest.mark.parametrize("second", [response(b"", 404), page()], ids=["404", "upstream-cdata"])
+def test_truncated_then_unavailable_cannot_be_a_confirmed_ordinance_gap(batch, second):
+    run, _, _, replies, _ = batch
+    replies["123456"] = [b"<LawService>", second, second] * 2
+    with pytest.raises(SystemExit):
+        run()
+    assert not cache.load_unresolved() and not cache.load_no_result_serials()
+    assert cache.get_detail("123456", historical=True) is None
+
+
+@pytest.mark.parametrize("bad", [
+    detail(OLD).replace(b"LawService", b"LawSearch"),
+    detail(OLD).replace(b"<LawService>", b"<LawService><resultCode>99</resultCode>"),
+], ids=["wrong-root", "body-status"])
+def test_error_with_real_metadata_is_not_a_detail(batch, bad):
+    _, _, _, replies, _ = batch
+    assert not cache.matches_detail(bad, "10", "123456", OLD)
+    replies["123456"] = bad
+    with pytest.raises(RuntimeError):
+        api_client.get_ordinance_detail("10", mst="123456", publication_entry=OLD)
+    assert cache.get_detail("123456", historical=True) is None
+
+
+def test_inactivity_check_accounts_for_each_http_attempt_once(batch):
+    from core import quota_budget
+
+    _, _, _, replies, _ = batch
+    replies["ID:10"] = ["<Law>일치하는 자치법규가 없습니다.</Law>".encode()]
+    attempts = []
+    source_errors._confirm_inactive(OLD, lambda: attempts.append(1))
+    assert len(attempts) == 2 and quota_budget.used_today() == 0
+
+
+def listed_rule():
+    return CURRENT | {"자치법규명": "테스트군 규칙", "공포번호": "12", "시행일자": "20060322"}
+
+
+@pytest.mark.parametrize("failure", ["xml", "404", "502", "timeout", "disconnect"])
+def test_use_exact_ordinance_id_response_after_unusable_serial(batch, monkeypatch, failure):
+    _, _, _, replies, calls = batch
+    row = listed_rule()
+    serial = row["자치법규일련번호"]
+    expected = detail(row).replace("규칙</자치법규종류>".encode(), b"C0002" + "</자치법규종류>".encode())
+    replies["ID:10"] = expected
+    attempts = []
+    if failure in {"timeout", "disconnect"}:
+        fetch = api_client.requests.get
+
+        def interrupted(*args, **kwargs):
+            if kwargs["params"].get("MST"):
+                calls.append(serial)
+                raise requests.ReadTimeout() if failure == "timeout" else requests.ConnectionError()
+            return fetch(*args, **kwargs)
+
+        monkeypatch.setattr(api_client.requests, "get", interrupted)
+    else:
+        replies[serial] = b"<LawService>" if failure == "xml" else response(b"", int(failure))
+    result = api_client.get_ordinance_detail("10", mst=serial, publication_entry=row,
+                                             on_request_attempt=lambda: attempts.append(1))
+    assert calls == [serial, serial, "ID:10"] and len(attempts) == 3
+    assert result == cache.get_detail(serial, historical=True) == expected
+    assert not cache.load_no_result_serials()
+
+
+@pytest.mark.parametrize("change", [
+    {"자치법규일련번호": "123458"}, {"공포일자": "20060323"}, {"지자체기관명": "다른군"},
+    {"시행일자": "20060401"}, {"공포번호": "13"}, {"제개정구분명": "폐지"},
+    {"자치법규종류": "조례"}, {"자치법규명": "다른 규칙"}, "absent", "empty", "404",
+])
+def test_ambiguous_ordinance_lookup_cannot_replace_prior_or_imply_absence(batch, change):
+    _, _, _, replies, calls = batch
+    row = listed_rule()
+    serial = row["자치법규일련번호"]
+    original = detail(row)
+    cache.put_detail(serial, original, historical=True)
+    replies[serial] = b"<LawService>"
+    if change == "empty":
+        alternate = detail(row, "")
+    elif change == "absent":
+        alternate = "<Law>일치하는 자치법규가 없습니다.</Law>".encode()
+    elif change == "404":
+        alternate = response(b"", 404)
+    else:
+        alternate = detail(row | change)
+    replies["ID:10"] = alternate
+    with pytest.raises(RuntimeError) as error:
+        api_client.get_ordinance_detail("10", mst=serial, refresh=True, publication_entry=row)
+    assert not isinstance(error.value, api_client.NoResultError)
+    assert calls == [serial, serial, "ID:10"]
+    assert cache.get_detail(serial, historical=True) == original and not cache.load_no_result_serials()
+
+
+@pytest.mark.parametrize("status", [401, 403, 429])
+def test_no_ordinance_fallback_on_auth_or_rate_limit(batch, status):
+    _, _, _, replies, calls = batch
+    replies["123457"] = response(b"", status)
+    with pytest.raises(requests.HTTPError):
+        api_client.get_ordinance_detail("10", mst="123457", publication_entry=listed_rule())
+    assert set(calls) == {"123457"}
+
+
+def test_recovery_cannot_hide_a_failed_scheduled_retry(batch, monkeypatch):
+    run, _, _, replies, calls = batch
+    cache.add_no_result_serial("123456")
+    monkeypatch.setattr(fetch_cache, "scheduled_rechecks", lambda _: {"123456"})
+    maintenance = b"<html>maintenance</html>"
+    replies["123456"] = maintenance
+    replies["123457"] = [maintenance, maintenance, detail(CURRENT)]
+    with pytest.raises(SystemExit, match="errors=1"):
+        run("--max-new-details", "3")
+    assert calls.count("123456") == 4 and calls.count("123457") == 3 and calls.count("234567") == 1
+    assert cache.get_detail("123457", historical=True) == detail(CURRENT)
+    assert cache.load_no_result_serials() == {"123456"}
+
+
+def test_recovery_cannot_turn_mixed_responses_into_a_new_gap(batch):
+    run, _, _, replies, _ = batch
+    replies["123456"] = [b"<LawService>", b"<LawService>", page(), page()]
     with pytest.raises(SystemExit):
         run()
     assert not cache.load_unresolved() and not cache.load_no_result_serials()

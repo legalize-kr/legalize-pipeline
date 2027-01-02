@@ -10,7 +10,7 @@ Usage (from legalize-pipeline root):
     python -m laws.fetch_cache                   # Fetch history + all historical details
     python -m laws.fetch_cache --skip-history    # Only cache current detail (old behavior)
     python -m laws.fetch_cache --limit 10        # Limit for testing
-    python -m laws.fetch_cache --workers 3       # Override concurrent workers (default: 5)
+    python -m laws.fetch_cache --workers 3       # Override concurrent workers
 """
 
 import argparse
@@ -22,14 +22,23 @@ from pathlib import Path
 
 from . import audit_history_vs_git, cache, detail_failure_allowlist
 from .api_client import (
+    RepeatedDetailFailure,
+    cached_law_root,
+    collect_laws,
+    fetch_history_inventory,
     get_law_detail,
     get_law_history,
     normalize_history_law_name,
     search_laws,
+    validate_issuance,
 )
-from .config import CONCURRENT_WORKERS
+from .config import CONCURRENT_WORKERS, DAILY_START
 from .history_allowlist import filter_and_check
 from core.counter import Counter
+from core.github_actions import report_unresolved_history
+from core.inventory import initial_history_only
+from core.quota_budget import DailyQuotaExhausted, run_cache_step
+from core.source_xml import xml_error_page
 
 logger = logging.getLogger(__name__)
 
@@ -41,25 +50,13 @@ def _exit_if_errors(phase: str, errors: int) -> None:
 
 def fetch_all_msts() -> list[dict]:
     """Fetch all law entries from search API (all pages)."""
-    all_laws = []
-    page = 1
-
-    while True:
-        result = search_laws(query="", page=page, display=100, include_pending=True)
-        all_laws.extend(result["laws"])
-        total = result["totalCnt"]
-        logger.info(f"Search page {page}: {len(all_laws)}/{total}")
-
-        if page * 100 >= total:
-            break
-        page += 1
-
-    return all_laws
+    return collect_laws(search_laws, include_pending=True)
 
 
-def _fetch_detail_task(mst: str, name: str, counter: Counter) -> None:
-    """Fetch a single detail, skipping if cached."""
-    if cache.get_detail(mst) is not None:
+def _fetch_detail_task(mst: str, name: str, counter: Counter, *, archived: bool = False) -> str | None:
+    """Skip only usable XML. Return an error page digest for independent history checks."""
+    cached = cache.get_detail(mst)
+    if cached is not None and cached_law_root(mst, cached) is not None:
         counter.inc("cached")
         return
 
@@ -72,11 +69,20 @@ def _fetch_detail_task(mst: str, name: str, counter: Counter) -> None:
             # when the response still matches the active allowlist entry.
             try:
                 get_law_detail(mst, max_retries=0)
+            except DailyQuotaExhausted:
+                raise
             except Exception as e:
                 if detail_failure_allowlist.accepted_entry(mst, e) is not None:
                     raise
                 get_law_detail(mst)
         counter.inc("fetched")
+    except DailyQuotaExhausted:
+        raise
+    except RepeatedDetailFailure as exc:
+        if archived and (cached is None or xml_error_page(cached)):
+            return exc.sha256
+        logger.error("%s", exc)
+        counter.inc("errors")
     except Exception as e:
         entry = detail_failure_allowlist.accepted_entry(mst, e)
         if entry is not None:
@@ -89,6 +95,32 @@ def _fetch_detail_task(mst: str, name: str, counter: Counter) -> None:
             return
         logger.error(f"Failed MST {mst} ({name}): {e}")
         counter.inc("errors")
+
+
+def _verify_history_gaps(gaps: dict[str, str], published: set[str]) -> None:
+    """Confirm old unpublished gaps independently. Never drop a current or published law."""
+    inventory = fetch_history_inventory()
+    for mst in gaps:
+        row = inventory.get(mst, {})
+        if (mst in published or row.get("현행연혁코드") != "연혁"
+                or not row.get("공포일자") or row["공포일자"] >= DAILY_START):
+            raise RuntimeError(f"Cannot confirm historical law gap for MST={mst}")
+    control = next((m for m, row in inventory.items() if m in published and row["현행연혁코드"] == "현행"), None)
+    if not control:
+        raise RuntimeError("No published current law available to verify source health")
+    validate_issuance(inventory[control], get_law_detail(control, live=True))
+
+    for mst, digest in gaps.items():
+        previous = cache.get_detail(mst)
+        if previous is not None:
+            if not xml_error_page(previous):
+                raise RuntimeError(f"Unexpected cached content for historical MST={mst}")
+            cache.quarantine_error_page(mst, previous)
+        logger.warning("Unresolved historical law MST=%s sha256=%s control=%s. Will retry.", mst, digest, control)
+    report_unresolved_history("Laws", len(gaps), details=[
+        f"MST `{mst}` returned the same error page twice, sha256=`{digest}`. Verified control `{control}`."
+        for mst, digest in sorted(gaps.items())
+    ])
 
 
 def _fetch_history_task(
@@ -109,6 +141,8 @@ def _fetch_history_task(
             counter.inc("cached")
         else:
             counter.inc("fetched")
+    except DailyQuotaExhausted:
+        raise
     except Exception as e:
         logger.error(f"Failed history for {name}: {e}")
         counter.inc("errors")
@@ -447,17 +481,24 @@ def main():
     mst_list = sorted(set(all_msts) | _load_all_cached_history_msts() | repo_msts)
     logger.info(f"Fetching detail for {len(mst_list)} historical MSTs (workers={workers})...")
 
+    # Only gaps already frozen by the publication pipeline can be deferred here.
+    archived = set()
+    if repo_msts:
+        backlog = initial_history_only(cache.CACHE_DIR / "laws_initial_history_only.json", set(), dry_run=True)
+        archived = backlog - repo_msts - {row["법령일련번호"] for row in all_laws}
+    gaps = {}
     detail_counter = Counter()
     done = 0
     total = len(mst_list)
 
     with ThreadPoolExecutor(max_workers=workers) as pool:
         futures = {
-            pool.submit(_fetch_detail_task, mst, "", detail_counter): mst
+            pool.submit(_fetch_detail_task, mst, "", detail_counter, archived=mst in archived): mst
             for mst in mst_list
         }
         for future in as_completed(futures):
-            future.result()
+            if digest := future.result():
+                gaps[futures[future]] = digest
             done += 1
             if done % 100 == 0:
                 c, f, e = detail_counter.snapshot()
@@ -469,7 +510,9 @@ def main():
     if known:
         logger.warning(f"Known detail failures skipped: known_failures={known}")
     _exit_if_errors("law detail fetch", e)
+    if gaps:
+        _verify_history_gaps(gaps, repo_msts)
 
 
 if __name__ == "__main__":
-    main()
+    run_cache_step(main)

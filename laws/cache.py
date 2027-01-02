@@ -60,7 +60,7 @@ def put_verified_detail(mst_id: str, law_id: str, content: bytes) -> None:
     if previous:
         try:
             previous_id = ElementTree.fromstring(previous).findtext("기본정보/법령ID")
-        except ElementTree.ParseError:
+        except (ElementTree.ParseError, LookupError, ValueError):
             previous_id = None
         if previous_id and previous_id != law_id:
             raise RuntimeError(f"Law ID changed for MST={mst_id}: {previous_id} -> {law_id}")
@@ -68,6 +68,16 @@ def put_verified_detail(mst_id: str, law_id: str, content: bytes) -> None:
         archive.parent.mkdir(parents=True, exist_ok=True)
         atomic_write_bytes(archive, previous)
     put_detail(mst_id, content)
+
+
+def quarantine_error_page(mst: str, content: bytes) -> None:
+    """Move verified error responses out of compiler inputs without discarding evidence."""
+    path = _detail_path(mst)
+    if path.read_bytes() != content:
+        raise RuntimeError(f"Law cache changed during verification for MST={mst}")
+    archive = CACHE_DIR / "superseded" / "laws" / mst / (hashlib.sha256(content).hexdigest() + ".xml")
+    archive.parent.mkdir(parents=True, exist_ok=True)
+    path.replace(archive)
 
 
 def list_cached_msts() -> list[str]:

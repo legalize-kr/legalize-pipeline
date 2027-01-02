@@ -11,7 +11,9 @@ import os
 from collections.abc import Callable
 from datetime import datetime, timedelta
 from pathlib import Path
+from threading import Lock
 from time import time
+from zoneinfo import ZoneInfo
 
 from .atomic_io import atomic_write_text
 from .config import CACHE_ROOT
@@ -27,6 +29,8 @@ def _parse_budget(value: str | None) -> float:
 
 DEFAULT_DAILY_BUDGET = _parse_budget(os.environ.get("LAW_API_DAILY_BUDGET"))
 STATE_FILE = CACHE_ROOT / "law_api_quota_budget.json"
+_request_lock = Lock()
+_KST = ZoneInfo("Asia/Seoul")
 
 
 class DailyQuotaExhausted(RuntimeError):
@@ -34,7 +38,7 @@ class DailyQuotaExhausted(RuntimeError):
 
     def __init__(self, message: str, day: str):
         super().__init__(message)
-        self.reset = int((datetime.fromisoformat(day) + timedelta(days=1)).timestamp())
+        self.reset = int((datetime.fromisoformat(day).replace(tzinfo=_KST) + timedelta(days=1)).timestamp())
 
 
 def run_cache_step(fetch: Callable[[], None]) -> None:
@@ -50,18 +54,22 @@ def run_cache_step(fetch: Callable[[], None]) -> None:
 
 
 def today_key() -> str:
-    return datetime.now().strftime("%Y-%m-%d")
+    return datetime.now(_KST).strftime("%Y-%m-%d")
 
 
 def load(path: Path | None = None) -> dict:
     if path is None:
         path = STATE_FILE
-    if not path.exists():
-        return {}
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError):
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
         return {}
+    except (ValueError, OSError) as exc:
+        raise RuntimeError("Cannot read shared API quota ledger") from exc
+    current = data.get(today_key(), {}) if isinstance(data, dict) else None
+    if not isinstance(current, dict) or any(type(v) is not int or v < 0 for v in current.values()):
+        raise RuntimeError("Invalid shared API quota ledger")
+    return data
 
 
 def record_requests(count: int, *, corpus: str, path: Path | None = None) -> None:
@@ -105,3 +113,11 @@ def ensure_headroom(
         if int(expected_requests) <= limit:
             raise DailyQuotaExhausted(message, day)
         raise RuntimeError(message)
+
+
+def record_attempt(corpus: str, *, check_quota: bool = True) -> None:
+    """Reserve the next HTTP attempt before dispatch, including retries in worker threads."""
+    with _request_lock:
+        if check_quota:
+            ensure_headroom(expected_requests=1, corpus=corpus)
+        record_requests(1, corpus=corpus)

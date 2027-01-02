@@ -6,6 +6,8 @@ from xml.etree import ElementTree
 import requests
 
 from core.http import make_request
+from core.quota_budget import record_attempt
+from core.source_xml import no_match, parse_xml, read_search, read_xml, require_success, search_text
 from core.throttle import Throttle
 
 from . import cache
@@ -30,6 +32,7 @@ def _request(url: str, params: dict) -> requests.Response:
         api_key=LAW_API_KEY,
         max_retries=MAX_RETRIES,
         backoff_base=BACKOFF_BASE_SECONDS,
+        on_attempt=lambda: record_attempt("precedents"),
     )
 
 
@@ -58,35 +61,14 @@ def search_precedents(
     if date_range:
         params["prncYd"] = date_range
 
-    resp = _request(f"{LAW_API_BASE}/lawSearch.do", params)
-    root = ElementTree.fromstring(resp.content)
-
-    # Check for error response
-    result = root.findtext("result")
-    if result and "실패" in result:
-        raise RuntimeError(f"API error (search page {page}): {result} - {root.findtext('msg', '')}")
-
-    total = root.findtext("totalCnt", "0")
-    page_num = root.findtext("page", "0")
-
-    precedents = []
-    for item in root.findall(".//prec"):
-        precedents.append({
-            "판례일련번호": item.findtext("판례일련번호", ""),
-            "사건명": item.findtext("사건명", ""),
-            "사건번호": item.findtext("사건번호", ""),
-            "선고일자": item.findtext("선고일자", ""),
-            "선고": item.findtext("선고", ""),
-            "법원명": item.findtext("법원명", ""),
-            "법원종류코드": item.findtext("법원종류코드", ""),
-            "사건종류명": item.findtext("사건종류명", ""),
-            "사건종류코드": item.findtext("사건종류코드", ""),
-            "판결유형": item.findtext("판결유형", ""),
-            "데이터출처명": item.findtext("데이터출처명", ""),
-            "판례상세링크": item.findtext("판례상세링크", ""),
-        })
-
-    return {"totalCnt": int(total), "page": int(page_num), "precedents": precedents}
+    _, root = read_search(lambda: _request(f"{LAW_API_BASE}/lawSearch.do", params), params)
+    fields = (
+        "판례일련번호", "사건명", "사건번호", "선고일자",
+        "선고", "법원명", "법원종류코드", "사건종류명",
+        "사건종류코드", "판결유형", "데이터출처명", "판례상세링크",
+    )
+    items = [{name: search_text(item.find(name), page) for name in fields} for item in root.findall(".//prec")]
+    return {"totalCnt": int(root.findtext("totalCnt")), "page": page, "precedents": items}
 
 
 class NoResultError(RuntimeError):
@@ -103,6 +85,28 @@ class NoResultError(RuntimeError):
         self.message = message
 
 
+def _require_precedent(root: ElementTree.Element, prec_id: str) -> None:
+    if no_match(root, "판례"):
+        raise NoResultError(prec_id, root.text.strip())
+    if (root.tag != "PrecService" or root.findtext("판례정보일련번호") != prec_id
+            or not any(root.findtext(field, "").strip() for field in ("판례내용", "판결요지", "판시사항"))):
+        raise RuntimeError(f"Invalid precedent detail for ID {prec_id}")
+
+
+def valid_cached_detail(prec_id: str, raw: bytes) -> bool:
+    try:
+        root = parse_xml(raw, f"precedent XML cache ID={prec_id}")
+        require_success(root, f"precedent cache ID={prec_id}")
+        _require_precedent(root, prec_id)
+    except NoResultError:
+        # Legacy no-match records are explicitly rechecked by the cache refresh.
+        raise
+    except (ElementTree.ParseError, RuntimeError):
+        logger.warning("Invalid precedent cache ID=%s. Checking the source.", prec_id)
+        return False
+    return True
+
+
 def get_precedent_detail(prec_id: str | int, *, refresh: bool = False) -> bytes:
     """Fetch raw precedent detail XML by ID.
 
@@ -116,23 +120,15 @@ def get_precedent_detail(prec_id: str | int, *, refresh: bool = False) -> bytes:
     prec_id = str(prec_id)
 
     cached = None if refresh else cache.get_detail(prec_id)
-    if cached is None:
-        params = {"target": "prec", "ID": prec_id, "type": "XML"}
-        raw = _request(f"{LAW_API_BASE}/lawService.do", params).content
-    else:
-        raw = cached
-
-    # Older caches can contain the API's explicit no-match XML.
-    root = ElementTree.fromstring(raw)
-    result = root.findtext("result")
-    if result and "실패" in result:
-        raise RuntimeError(f"API error for prec_id {prec_id}: {result} - {root.findtext('msg', '')}")
-
-    if root.tag == "Law" and "일치하는 판례가 없습니다" in (root.text or ""):
-        raise NoResultError(prec_id, root.text.strip())
-    if root.tag != "PrecService" or root.findtext("판례정보일련번호") != prec_id:
-        raise RuntimeError(f"Invalid precedent detail for ID {prec_id}")
-
-    if cached is None:
-        cache.put_detail(prec_id, raw)
+    if cached is not None and valid_cached_detail(prec_id, cached):
+        return cached
+    params = {"target": "prec", "ID": prec_id, "type": "XML"}
+    raw, root = read_xml(lambda: _request(f"{LAW_API_BASE}/lawService.do", params),
+                         f"precedent XML ID={prec_id}")
+    if no_match(root, "판례"):
+        previous = cache.get_detail(prec_id) if refresh else cached
+        if previous is not None and not valid_cached_detail(prec_id, previous):
+            raise RuntimeError(f"Cannot confirm absence with an invalid precedent cache ID={prec_id}")
+    _require_precedent(root, prec_id)
+    cache.put_detail(prec_id, raw)
     return raw
