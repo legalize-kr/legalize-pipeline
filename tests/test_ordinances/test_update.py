@@ -84,7 +84,7 @@ def test_run_imports_only_uncommitted_serials_for_existing_identity(tmp_path, mo
     monkeypatch.setattr(
         update,
         "import_from_cache",
-        lambda repo, limit, commit, serials, skip_dedup: imported.extend(serials)
+        lambda repo, limit, commit, serials, skip_dedup, defer_empty: imported.extend(serials)
         or {"written": 1, "committed": 1, "skipped": 0, "errors": 0},
     )
     monkeypatch.setattr(update, "_date_range", lambda days: "20260101~20260115")

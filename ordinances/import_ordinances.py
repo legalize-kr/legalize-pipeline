@@ -112,6 +112,7 @@ def import_from_cache(
     commit: bool = False,
     serials: list[str] | None = None,
     skip_dedup: bool = False,
+    defer_empty: set[str] | None = None,
 ) -> dict[str, int]:
     counters = {"written": 0, "deleted": 0, "committed": 0, "skipped": 0, "errors": 0}
     repo_dir.mkdir(parents=True, exist_ok=True)
@@ -180,6 +181,7 @@ def import_from_cache(
         return counters
 
     committed_serials, published_versions = committed_metadata(repo_dir) if commit else (set(), {})
+    blocked = set()
     for entry in sorted(entries, key=_sort_key):
         try:
             if entry["serial"] in committed_serials:
@@ -197,6 +199,13 @@ def import_from_cache(
                     f"Older revision {entry['serial']} would replace a newer ordinance; "
                     "rebuild its history in an isolated repository before publication"
                 )
+            if defer_empty is not None and commit and previous_path:
+                # Keep the published body and the issuance order for this ID.
+                if not entry["repeal"] and not entry["has_text"] and current.get("본문출처") != "parsing-failed":
+                    blocked.add(entry["identity"])
+                if entry["identity"] in blocked:
+                    defer_empty.add(entry["serial"])
+                    continue
             if entry["repeal"]:
                 previous_path = latest_paths.pop(entry["identity"], None)
                 deleted_path = previous_path if previous_path and _remove_stale_path(repo_dir, previous_path) else None

@@ -112,6 +112,9 @@ def _daily_inventory(
     published: dict[str, tuple[str, str]], repo: Path, *, check_source: bool = False,
 ) -> tuple[dict[str, dict], set[str], dict[str, int]]:
     current, listed = _read_inventory(workers)
+    for serial, record in cache.load_unresolved().items():
+        if record["reason"] == "upstream_xml_eof" and listed.get(serial, {}).get(IDENTITY) != record["id"]:
+            raise RuntimeError(f"Unresolved ordinance missing or changed in history: {serial}")
     current_ids = {row[IDENTITY] for row in current}
     recent = {s for s, row in listed.items() if _within_date_range(row, date_range)}
     daily_ids = {row[IDENTITY] for s, row in listed.items() if s in recent or row["공포일자"] >= DAILY_START}
@@ -278,15 +281,25 @@ def run(
     cached, fetched, fetch_errors = fetch_counter.snapshot()
     deferred = _deferred_serials(import_serials) if commit and not fetch_errors else set()
     if pending_xml and not fetch_errors:
-        source_errors.verify_pending(pending_xml, list(selected.values()), repo)
-        deferred.update(pending_xml)
+        deferred.update(source_errors.verify_pending(pending_xml, list(selected.values()), repo))
+    missing_text = set()
     import_stats = import_from_cache(
         repo,
         limit=None,
         commit=commit,
         serials=[serial for serial in import_serials if serial not in deferred] if not fetch_errors else [],
         skip_dedup=daily,
+        **({"defer_empty": missing_text} if daily else {}),
     )
+    if missing_text:
+        deferred.update(missing_text)
+        message = ("Published text retained because both articles and addenda are missing. "
+                   f"Held revisions, including successors, will retry: {', '.join(sorted(missing_text))}")
+        logger.warning("%s", message)
+        if summary_path := os.environ.get("GITHUB_STEP_SUMMARY"):
+            print(f"::warning title=Pending ordinance text::{message}")
+            with Path(summary_path).open("a", encoding="utf-8") as summary:
+                summary.write(f"\n{message}\n")
     stats = {
         "cached": cached,
         "fetched": fetched,

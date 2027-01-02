@@ -327,7 +327,7 @@ def fetch_details(
     *,
     refresh_cached: bool = False,
     source_failures: dict[str, str] | None = None,
-    pending_xml: dict[str, str] | None = None,
+    pending_xml: dict[str, tuple[str, str | None]] | None = None,
     failed_entries: list[dict] | None = None,
     recovery: bool = False,
     check_quota: bool = True,
@@ -339,6 +339,8 @@ def fetch_details(
         ordinance_id = str(entry.get("자치법규ID", ""))
         ordinance_mst = str(entry.get("자치법규일련번호", ""))
         cache_key = ordinance_mst or ordinance_id
+        if ordinance_mst in unresolved and ordinance_id != unresolved[ordinance_mst]["id"]:
+            raise RuntimeError(f"Unresolved ordinance changed identity for MST={ordinance_mst}")
         if ordinance_id and cache_key and cache_key not in seen:
             seen.add(cache_key)
             ids.append(entry)
@@ -349,6 +351,7 @@ def fetch_details(
     quota = _QuotaBatch(check_quota=check_quota)
     known_missing = cache.load_no_result_serials()
     restored = set()
+    recovered_xml = set()
     completed = 0
     pool = ThreadPoolExecutor(max_workers=workers)
     source = iter(ids)
@@ -378,15 +381,18 @@ def fetch_details(
                     serial = entry.get("자치법규일련번호")
                     if success and serial in known_missing:
                         restored.add(serial)
+                    if success and serial in unresolved and unresolved[serial]["reason"] == "upstream_xml_eof":
+                        recovered_xml.add(serial)
                     elif success is False and failed_entries is not None:
                         failed_entries.append(entry)
                 except (UpstreamXMLFailure, PendingXML) as exc:
-                    failures = pending_xml if isinstance(exc, PendingXML) else source_failures
-                    if failures is None:
+                    if isinstance(exc, PendingXML) and pending_xml is not None:
+                        pending_xml[exc.serial] = exc.digests
+                    elif isinstance(exc, UpstreamXMLFailure) and source_failures is not None:
+                        source_failures[exc.serial] = exc.sha256
+                    else:
                         logger.error("%s", exc)
                         counter.inc("errors")
-                    else:
-                        failures[exc.serial] = exc.sha256
                 completed += 1
                 if completed % 500 == 0:
                     logger.info("ordinance detail progress: completed=%s/%s stats=%s", completed, len(ids), counter.snapshot_all())
@@ -403,6 +409,8 @@ def fetch_details(
     if restored:
         cache.clear_no_result_serials(restored)
         logger.info("Recovered %d previously unavailable ordinance details", len(restored))
+    if recovered_xml:
+        cache.save_unresolved({s: value for s, value in unresolved.items() if s not in recovered_xml})
     return counter
 
 
@@ -531,7 +539,7 @@ def main() -> None:
             source_errors.verify_pending(pending_xml, entries, args.published_repo, quota.record_attempt)
         finally:
             quota.flush()
-        checkpoint.clear_processed(set(pending_xml))
+        unresolved = cache.load_unresolved()
     if not errors and full_history and (source_failures or had_unresolved):
         if source_failures:
             if not args.skip_quota_check:

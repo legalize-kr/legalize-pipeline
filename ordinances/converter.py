@@ -106,6 +106,18 @@ def normalize_text(value: str) -> str:
     return re.sub(r"\s+", " ", unicodedata.normalize("NFC", value or "")).strip()
 
 
+def comparison_value(field: str, value: str) -> str:
+    """Compare provider formatting without changing XML, paths or published text."""
+    value = normalize_text(value)
+    if field == "공포번호" and value.isdecimal():
+        return value.lstrip("0") or "0"
+    if field == "자치법규종류":
+        return normalize_ordinance_type(value)
+    if field == "자치법규명":
+        return value.replace("·", "ㆍ")
+    return value
+
+
 def _to_date(date_str: str) -> datetime.date | str:
     if not date_str:
         return date_str

@@ -25,7 +25,7 @@ from .config import (
     REQUEST_DELAY_SECONDS,
     TYPE_CODES,
 )
-from .converter import parse_ordinance_xml
+from .converter import comparison_value, parse_ordinance_xml
 from .detail_xml import parse_detail
 
 logger = logging.getLogger(__name__)
@@ -45,10 +45,14 @@ class IncompleteSourceXML(RepeatedSourceError):
     description = "upstream EOF for ordinance MST"
 
 
-class PendingXML(RepeatedSourceError):
-    """Both MST and ID returned the identical upstream EOF page. Lists still need verification."""
+class PendingXML(RuntimeError):
+    """A repeated EOF needs independent inventory checks before it can be deferred."""
 
-    description = "upstream EOF by both keys for ordinance MST"
+    def __init__(self, error: IncompleteSourceXML, by_id: bytes | None):
+        super().__init__(str(error))
+        self.serial = error.serial
+        # None means an explicit no-match, never a transport error.
+        self.digests = (error.sha256, hashlib.sha256(by_id).hexdigest() if by_id is not None else None)
 
 
 def _source_error(raw: bytes, serial: str) -> RepeatedSourceError | None:
@@ -177,9 +181,10 @@ def get_ordinance_detail(
         if isinstance(exc, requests.RequestException) and not can_check_alternate(exc):
             raise
         row = publication_entry or {}
+        repeal = "폐지" in row.get("제개정구분명", "")
         if (not mst or row.get("자치법규일련번호") != mst or row.get("자치법규ID") != ordinance_id
                 or not all(row.get(k) for k in ("자치법규명", "지자체기관명", "공포일자", "제개정구분명"))
-                or "폐지" in row["제개정구분명"]):
+                or (repeal and not isinstance(exc, IncompleteSourceXML))):
             raise
         # ID returns the latest revision. Accept it only for the exact listed
         # issuance. An alternate failure cannot establish a negative cache entry.
@@ -193,16 +198,22 @@ def get_ordinance_detail(
                     if (attempt == 0 and response is None and isinstance(alternate, requests.RequestException)
                             and can_check_alternate(alternate)):
                         continue
-                    if (response is not None and response.status_code == 200
+                    if isinstance(alternate, NoResultError):
+                        raise PendingXML(exc, None) from alternate
+                    if (not repeal and response is not None and response.status_code == 200
                             and hashlib.sha256(response.content).hexdigest() == exc.sha256):
-                        raise PendingXML(mst, response.content) from alternate
+                        raise PendingXML(exc, response.content) from alternate
                 raise RuntimeError(f"Unconfirmed ordinance ID={ordinance_id} MST={mst}") from alternate
+        if repeal:
+            raise RuntimeError(f"Cannot substitute an ID response for a repeal MST={mst}") from exc
+        if isinstance(exc, IncompleteSourceXML) and not cache.matches_detail(raw, ordinance_id, mst):
+            raise PendingXML(exc, raw) from exc
         validate_recovery(row, raw, strict=True)
         logger.warning("Checked ordinance MST=%s via ID=%s", mst, ordinance_id)
     if publication_entry and not cache.matches_detail(raw, ordinance_id, mst, publication_entry):
         raise RuntimeError(f"Ordinance detail does not match the listed issuance for MST={mst}")
     if retry_entry:
-        validate_recovery(retry_entry, raw)
+        validate_recovery(retry_entry, raw, strict=True)
     cache.put_detail(cache_key, raw, historical=historical)
     return raw
 
@@ -253,7 +264,8 @@ def validate_recovery(entry: dict, raw: bytes, *, strict: bool = False) -> None:
     if strict:
         fields = ("자치법규명", "지자체기관명", "자치법규종류", "공포번호", "시행일자")
         if (metadata["제개정구분"] != entry["제개정구분명"]
-                or any(entry.get(k) and metadata[k] != entry[k].strip() for k in fields)):
+                or any(entry.get(k) and comparison_value(k, metadata[k]) != comparison_value(k, entry[k])
+                       for k in fields)):
             raise RuntimeError(f"Ordinance detail disagrees with listing for MST={entry['자치법규일련번호']}")
     _require_body(detail)
 
