@@ -1,5 +1,7 @@
 """Tests for the mixed legacy-ID and serial-key ordinance cache layout."""
 
+import pytest
+
 from ordinances import cache
 from .test_converter import SAMPLE_XML
 
@@ -44,6 +46,31 @@ def test_reassignment_keeps_legacy_file_for_another_issuance(tmp_path, monkeypat
 
     assert cache.get_detail("2000111") == other
     assert [p.read_bytes() for p in (tmp_path / "superseded/12345").glob("*.xml")] == [old]
+
+
+def test_same_issuance_text_correction_preserves_original_and_updates_both_inputs(tmp_path, monkeypatch):
+    monkeypatch.setattr(cache, "CACHE_DIR", tmp_path)
+    monkeypatch.setattr(cache, "HISTORY_DIR", tmp_path / "history")
+    old = SAMPLE_XML.replace("테스트를", "720명을").encode()
+    new = old.replace(b"720", b"748")
+    cache.put_detail("2000111", old)
+    cache.seed_history_from_current()
+    cache.put_detail("12345", new, historical=True)
+    cache.put_detail("12345", new, historical=True)
+    assert cache.get_detail("12345", historical=True) == cache.get_detail("2000111") == new
+    assert [p.read_bytes() for p in (tmp_path / "superseded/12345").glob("*.xml")] == [old]
+
+
+def test_metadata_change_cannot_erase_last_copy_of_legacy_text(tmp_path, monkeypatch):
+    monkeypatch.setattr(cache, "CACHE_DIR", tmp_path)
+    monkeypatch.setattr(cache, "HISTORY_DIR", tmp_path / "history")
+    empty = (SAMPLE_XML.split("<조문단위>")[0] + "</자치법규>").encode()
+    cache.put_detail("2000111", SAMPLE_XML.encode())
+    cache.put_detail("12345", empty, historical=True)
+    with pytest.raises(ValueError, match="existing ordinance text"):
+        cache.put_detail("12345", empty.replace(b"7825", b"7826"), historical=True)
+    assert cache.get_detail("12345", historical=True) == empty
+    assert cache.get_detail("2000111") == SAMPLE_XML.encode()
 
 
 def test_historical_lookup_does_not_return_colliding_legacy_id(tmp_path, monkeypatch):

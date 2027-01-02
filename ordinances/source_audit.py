@@ -92,12 +92,14 @@ def audit(
 
     def probe(key: tuple[str, str]) -> tuple[str, str, str]:
         identity, mst = key
+        serial = ""
         label = f"ID={identity} MST={mst or '-'}"
         try:
             raw = api_client.live_detail(
                 identity, mst=mst, retry_not_found=bool(mst), on_request_attempt=quota.record_attempt,
             )
-            detail = parse_ordinance_xml(raw)["metadata"]
+            parsed = parse_ordinance_xml(raw)
+            detail = parsed["metadata"]
             serial = detail[SERIAL]
             if not serial.isdecimal():
                 return "", "source_incomplete", f"{label} invalid detail serial"
@@ -105,22 +107,39 @@ def audit(
             row = listed.get(serial)
             if row:
                 changes = _differences(row, detail, raw)
-                if not changes:
-                    return serial, "", ""
-                return serial, "source_mismatches", f"{label} {', '.join(changes)} {_evidence(raw)}"
+                if changes:
+                    return serial, "source_mismatches", f"{label} {', '.join(changes)} {_evidence(raw)}"
 
-            # ID may legitimately return a listed future or historical version.
-            # Only an identical direct MST response confirms an unlisted issuance.
-            label += f" current_MST={current_msts[identity]} {_evidence(raw)}"
-            confirmed = api_client.live_detail(identity, mst=serial, on_request_attempt=quota.record_attempt)
-            if confirmed != raw:
-                return "", "source_incomplete", f"{label} different_mst_sha256={hashlib.sha256(confirmed).hexdigest()}"
-            return serial, "source_unlisted", f"{label} absent from current and historical inventories"
-        except (requests.RequestException, ParseError, RuntimeError, ValueError) as exc:
+                # Same serial and issuance fields can conceal a corrected article.
+                cached = cache.get_detail(serial, historical=True) if serial in committed else None
+                if cached is None or cached == raw:
+                    return serial, "", ""
+                label += f" cached_sha256={hashlib.sha256(cached).hexdigest()}"
+                if not cache.matches_detail(cached, identity, serial):
+                    return serial, "source_incomplete", f"{label} invalid prior XML {_evidence(raw)}"
+                prior = parse_ordinance_xml(cached)
+                fields = [k for k in ("articles", "addenda", "source_fields") if prior[k] != parsed[k]]
+                if not fields:
+                    return serial, "", ""
+                label += f" cached_changes={','.join(fields)} {_evidence(raw)}"
+                status = "source_mismatches"
+            else:
+                label += f" current_MST={current_msts[identity]} {_evidence(raw)}"
+                label += " absent from current and historical inventories"
+                status = "source_unlisted"
+
+            # ID can resolve to another version. Confirm any new evidence by serial.
+            if not mst:
+                confirmed = api_client.live_detail(identity, mst=serial, on_request_attempt=quota.record_attempt)
+                if confirmed != raw:
+                    digest = hashlib.sha256(confirmed).hexdigest()
+                    return serial, "source_incomplete", f"{label} different_mst_sha256={digest}"
+            return serial, status, label
+        except (OSError, ParseError, RuntimeError, ValueError) as exc:
             message = f"{label} {type(exc).__name__}"
             if isinstance(exc, requests.HTTPError) and exc.response is not None:
                 message += f" status={exc.response.status_code}"
-            return "", "source_incomplete", message
+            return serial, "source_incomplete", message
 
     def collect(pool, keys, counter):
         for serial, status, message in pool.map(probe, keys):

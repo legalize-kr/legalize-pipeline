@@ -97,29 +97,31 @@ def put_detail(cache_key: str, content: bytes, *, historical: bool = False) -> N
         old = path.read_bytes()
         if old == content:
             return
-        old_id, old_serial, old_day, old_kind, old_text = _detail_revision(old)
-        new_id, serial, day, kind, text = _detail_revision(content)
+        old_id, old_serial, _, _, old_text = _detail_revision(old)
+        new_id, serial, _, kind, text = _detail_revision(content)
+        # The provider can correct articles without changing any issuance field.
         if (serial == old_serial == str(cache_key) and serial.isdecimal()
-                and old_id.isdecimal() and new_id.isdecimal()
-                and (old_id, old_day, old_kind, old_text) != (new_id, day, kind, text)):
-            if old_id == new_id and old_text and not text and "폐지" not in kind:
-                raise ValueError(f"Refusing to discard existing ordinance text for MST={serial}")
+                and old_id.isdecimal() and new_id.isdecimal()):
             # A legacy ID file can be a hard link to the old serial file.
+            legacy = detail_path(old_id)
+            previous = legacy.read_bytes() if legacy.is_file() else None
+            if previous and previous != old and not matches_detail(previous, old_id, serial):
+                previous = None
+            if old_id == new_id and not text and "폐지" not in kind:
+                if old_text or (previous and matches_detail(previous, old_id, serial, require_text=True)):
+                    raise ValueError(f"Refusing to discard existing ordinance text for MST={serial}")
             # Preserve both responses outside the two compiler input globs.
             archive = CACHE_DIR / "superseded" / serial
             archive.mkdir(parents=True, exist_ok=True)
             atomic_write_bytes(archive / f"{old_id}-{hashlib.sha256(old).hexdigest()}.xml", old)
-            legacy = detail_path(old_id)
-            if legacy.is_file():
-                previous = legacy.read_bytes()
-                if matches_detail(previous, old_id, serial):
-                    backup = archive / f"{old_id}-{hashlib.sha256(previous).hexdigest()}.xml"
-                    if new_id != old_id:
-                        legacy.replace(backup)
-                    else:
-                        if previous != old:
-                            atomic_write_bytes(backup, previous)
-                        atomic_write_bytes(legacy, content)
+            if previous:
+                backup = archive / f"{old_id}-{hashlib.sha256(previous).hexdigest()}.xml"
+                if new_id != old_id:
+                    legacy.replace(backup)
+                else:
+                    if previous != old:
+                        atomic_write_bytes(backup, previous)
+                    atomic_write_bytes(legacy, content)
     atomic_write_bytes(path, content)
 
 

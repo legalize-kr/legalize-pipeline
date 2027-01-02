@@ -125,6 +125,51 @@ def test_source_audit_checks_the_original_title_before_joining_lines(monkeypatch
     assert stats["source_msts"] == 1 and not stats["source_incomplete"]
 
 
+@pytest.mark.parametrize("scenario", [
+    "articles", "addenda", "only_mst", "unstable", "unavailable", "invalid_cache", "format", "unpublished",
+])
+def test_check_same_issuance_against_prior_xml(tmp_path, monkeypatch, caplog, scenario):
+    monkeypatch.setattr(cache, "CACHE_DIR", tmp_path)
+    monkeypatch.setattr(cache, "HISTORY_DIR", tmp_path / "history")
+    monkeypatch.setattr(source_audit, "scheduled_rechecks", set)
+    row = _row("11", "102", "406")
+    old = _xml(row).decode().replace("본문", "720명").replace(
+        "</자치법규>", "<부칙><부칙내용>원문</부칙내용></부칙></자치법규>",
+    ).encode()
+    new = old.replace(b"720", b"748")
+    if scenario == "addenda":
+        new = old.replace("원문".encode(), "정정".encode())
+    if scenario == "format":
+        new = old.replace(b"><", b">\n<")
+    if scenario == "invalid_cache":
+        old = old[:-20]
+    cache.put_detail("102", old, historical=True)
+    calls = []
+
+    def lookup(identity, *, mst, **kwargs):
+        calls.append((identity, mst))
+        if scenario == "unavailable" and mst:
+            raise requests.Timeout("unconfirmed")
+        return old if scenario == "unstable" and mst else new
+
+    monkeypatch.setattr(api_client, "live_detail", lookup)
+    current = [] if scenario == "only_mst" else [row]
+    committed = set() if scenario == "unpublished" else {"102"}
+    stats = source_audit.audit(current, {"102": row}, since="20261214", workers=1,
+                               required={"102"}, committed=committed, reserve=0)
+    confirmed = scenario in {"articles", "addenda", "only_mst"}
+    assert stats["source_mismatches"] == int(confirmed)
+    assert stats["source_incomplete"] == int(scenario in {"unstable", "unavailable", "invalid_cache"})
+    assert calls == ([("11", "")] if current else []) + (
+        [("11", "102")] if confirmed or scenario in {"unstable", "unavailable"} else []
+    )
+    if confirmed:
+        assert "cached_changes=" + ("addenda" if scenario == "addenda" else "articles") in caplog.text
+        assert all(hashlib.sha256(raw).hexdigest() in caplog.text for raw in (old, new))
+    assert "720명" not in caplog.text and "748명" not in caplog.text
+    assert cache.get_detail("102", historical=True) == old
+
+
 def test_rotation_covers_all_published_versions_and_new_filings_but_not_the_initial_backlog(monkeypatch):
     current = _row("11", "102", "124")
     old = _row("11", "101", "123")
