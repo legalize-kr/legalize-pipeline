@@ -15,7 +15,7 @@ from core.quota_budget import ensure_headroom
 
 from . import api_client, cache
 from .config import STORAGE_TYPES
-from .converter import comparison_value, parse_ordinance_xml
+from .converter import parse_ordinance_xml
 from .fetch_cache import _QuotaBatch
 
 logger = logging.getLogger(__name__)
@@ -23,12 +23,12 @@ IDENTITY = "자치법규ID"
 SERIAL = "자치법규일련번호"
 
 
-def _differences(row: dict, detail: dict) -> list[str]:
+def _differences(row: dict, detail: dict, raw: bytes) -> list[str]:
     changes = []
     for field in (IDENTITY, "공포번호", "공포일자", "시행일자", "제개정구분명", "자치법규종류", "지자체기관명", "자치법규명"):
         listed = row.get(field, "")
         actual = detail["제개정구분" if field == "제개정구분명" else field]
-        if comparison_value(field, listed) != comparison_value(field, actual):
+        if not api_client.matches_listing_field(field, listed, actual, raw):
             changes.append(f"{field} listed={listed[:100]!r} detail={actual[:100]!r}")
     return changes
 
@@ -104,7 +104,7 @@ def audit(
             label = f"ID={identity} MST={serial}"
             row = listed.get(serial)
             if row:
-                changes = _differences(row, detail)
+                changes = _differences(row, detail, raw)
                 if not changes:
                     return serial, "", ""
                 return serial, "source_mismatches", f"{label} {', '.join(changes)} {_evidence(raw)}"

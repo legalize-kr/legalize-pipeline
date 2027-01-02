@@ -110,6 +110,21 @@ def test_rolling_id_can_return_a_listed_history_entry_and_an_amendment_can_requi
     assert stats["source_unlisted"] == stats["source_incomplete"] == 0
 
 
+@pytest.mark.parametrize("title,mismatches", [
+    ("예시\n조례", 0), ("예시 조례", 1), ("다른\n조례", 1),
+    ("예시\n조례<추가>문구</추가>", 1), ("예시\n조례</자치법규명><자치법규명>다른 조례", 1),
+])
+def test_source_audit_checks_the_original_title_before_joining_lines(monkeypatch, title, mismatches):
+    row = _row("11", "102", "123") | {"자치법규명": "예시조례"}
+    fields = "".join(f"<{k}>{v}</{k}>" for k, v in (row | {"자치법규명": title}).items())
+    raw = f"<LawService><자치법규기본정보>{fields}</자치법규기본정보></LawService>".encode()
+    monkeypatch.setattr(api_client, "live_detail", lambda *args, **kwargs: raw)
+    stats = source_audit.audit([], {"102": row}, since="20261214", workers=1,
+                               required={"102"}, committed=set(), reserve=0)
+    assert stats["source_mismatches"] == mismatches
+    assert stats["source_msts"] == 1 and not stats["source_incomplete"]
+
+
 def test_rotation_covers_all_published_versions_and_new_filings_but_not_the_initial_backlog(monkeypatch):
     current = _row("11", "102", "124")
     old = _row("11", "101", "123")

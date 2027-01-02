@@ -509,6 +509,22 @@ def test_alternate_matches_the_audited_title_despite_repeated_spaces(upstream):
     assert cache.get_detail("311", historical=True) == detail(NEW)
 
 
+@pytest.mark.parametrize("separator,accepted", [("\n", True), ("\r\n", True), (" ", False), ("\n ", False)])
+def test_alternate_may_join_an_xml_title_only_at_an_actual_line_break(upstream, separator, accepted):
+    run, repo, replies, _, history, current = upstream
+    current[0] = history[1] = NEW | {"자치법규명": "예시규칙"}
+    row = NEW | {"자치법규명": f"예시{separator}규칙"}
+    raw = (f"<LawService><자치법규기본정보>{fields(row)}</자치법규기본정보>"
+           "<조><조문번호>1</조문번호><조내용>제1조 본문</조내용></조></LawService>").encode()
+    replies["ID:10"] = raw
+    stats = run("daily")
+    assert stats["fetch_errors"] == (0 if accepted else 1)
+    assert cache.get_detail("311", historical=True) == (raw if accepted else None)
+    if accepted:
+        assert stats["committed"] == 2
+        assert len(list(repo.rglob("예시 규칙/본문.md"))) == 1
+
+
 def test_pending_xml_retries_leave_room_for_new_revisions_in_one_slot_batches(upstream):
     run, _, _, calls, _, _ = upstream
     run("single")

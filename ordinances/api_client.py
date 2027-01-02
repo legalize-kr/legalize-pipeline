@@ -289,6 +289,22 @@ def live_detail(
     return raw
 
 
+def matches_listing_field(field: str, listed: str, actual: str, raw: bytes) -> bool:
+    expected = comparison_value(field, listed)
+    if comparison_value(field, actual) == expected:
+        return True
+    if field != "자치법규명":
+        return False
+    # Search and JSON can omit hard wraps in the XML title. The converted
+    # name has already lost the distinction between a newline and a space.
+    root = parse_detail(raw)
+    title = root.find("자치법규기본정보/자치법규명")
+    if title is None or len(title) or len(root.findall(".//자치법규명")) != 1:
+        return False
+    text = title.text or ""
+    return "\n" in text and comparison_value(field, text.replace("\n", "")) == expected
+
+
 def validate_recovery(entry: dict, raw: bytes, *, strict: bool = False) -> None:
     detail = parse_ordinance_xml(raw)
     metadata = detail["metadata"]
@@ -299,7 +315,7 @@ def validate_recovery(entry: dict, raw: bytes, *, strict: bool = False) -> None:
     if strict:
         fields = ("자치법규명", "지자체기관명", "자치법규종류", "공포번호", "시행일자")
         if (metadata["제개정구분"] != entry["제개정구분명"]
-                or any(entry.get(k) and comparison_value(k, metadata[k]) != comparison_value(k, entry[k])
+                or any(entry.get(k) and not matches_listing_field(k, entry[k], metadata[k], raw)
                        for k in fields)):
             raise RuntimeError(f"Ordinance detail disagrees with listing for MST={entry['자치법규일련번호']}")
     _require_body(detail)
