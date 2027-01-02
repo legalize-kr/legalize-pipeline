@@ -8,6 +8,7 @@ from xml.etree import ElementTree
 
 from .cache import CACHE_DIR
 from .converter import format_date, normalize_ordinance_type
+from .detail_xml import parse_detail
 from .jurisdictions import UnknownJurisdiction, split_jurisdiction
 
 
@@ -23,7 +24,7 @@ def analyze(cache_dir: Path = CACHE_DIR) -> dict:
     date_errors = 0
     total = 0
     for path in sorted(cache_dir.glob("*.xml")):
-        root = ElementTree.fromstring(path.read_bytes())
+        root = parse_detail(path.read_bytes())
         total += 1
         ordinance_type = normalize_ordinance_type(_text(root, "자치법규종류"))
         counts_by_type[ordinance_type] += 1

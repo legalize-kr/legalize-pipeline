@@ -130,7 +130,8 @@ entries:
     reason: "upstream_malformed_xml"
     expected_error: "not well-formed (invalid token)"
     # Revalidated 2026-11-02; evidence: tests/fixtures/detail_failures_20261102.json
-    expires_on: "2027-01-31"
+    # Retired after verifying raw XML with ordinances.detail_xml.
+    expires_on: "2027-01-02"
   # lawService.do returned HTTP 500 after all retries in all three runs.
   - serials:
       - "899529"
@@ -171,7 +172,8 @@ entries:
     reason: "upstream_malformed_xml"
     expected_error: "mismatched tag"
     # Revalidated 2026-11-02; evidence: tests/fixtures/detail_failures_20261102.json
-    expires_on: "2027-01-31"
+    # Retired after verifying raw XML with ordinances.detail_xml.
+    expires_on: "2027-01-02"
   # Reproduced with the same missing serial response in Daily Cache Refresh
   # runs 30207300327, 30376390776, and 30467581002.
   - serials:

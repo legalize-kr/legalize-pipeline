@@ -11,6 +11,7 @@ from core.markdown import escape_accidental_markdown_links
 from laws.converter import articles_to_markdown
 
 from .config import STORAGE_TYPES, TYPE_CODES
+from .detail_xml import parse_detail
 from .failures import quarantine_type
 from .jurisdictions import UnknownJurisdiction, split_jurisdiction
 
@@ -244,7 +245,7 @@ def _addenda_nodes(root: ElementTree.Element) -> list[dict]:
 
 
 def parse_ordinance_xml(raw_xml: bytes | str) -> dict:
-    root = ElementTree.fromstring(raw_xml)
+    root = parse_detail(raw_xml)
     metadata = {
         "자치법규ID": _text(root, ".//자치법규ID"),
         "자치법규일련번호": _text(root, ".//자치법규일련번호"),

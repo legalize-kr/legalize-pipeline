@@ -18,6 +18,7 @@ from core.source_xml import require_success
 
 from .config import ORDINANCE_CACHE_DIR
 from .converter import parse_ordinance_xml
+from .detail_xml import parse_detail
 
 CACHE_DIR = Path(os.environ["LEGALIZE_ORDINANCE_CACHE_DIR"]) if os.environ.get("LEGALIZE_ORDINANCE_CACHE_DIR") else ORDINANCE_CACHE_DIR
 HISTORY_DIR = CACHE_DIR / "history"
@@ -36,7 +37,7 @@ def detail_path(cache_key: str, *, historical: bool = False) -> Path:
 
 def _detail_revision(raw: bytes) -> tuple[str, str, str, str, bool]:
     try:
-        root = ElementTree.fromstring(raw)
+        root = parse_detail(raw)
         require_success(root, "ordinance cache")
     except (ElementTree.ParseError, LookupError, ValueError, RuntimeError):
         return "", "", "", "", False

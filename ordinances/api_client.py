@@ -26,6 +26,7 @@ from .config import (
     TYPE_CODES,
 )
 from .converter import parse_ordinance_xml
+from .detail_xml import parse_detail
 
 logger = logging.getLogger(__name__)
 
@@ -223,6 +224,7 @@ def live_detail(
             **({"max_retries": max_retries} if max_retries is not None else {}),
         ),
         f"ordinance XML ID={ordinance_id} MST={mst}", retries=0 if max_retries == 0 else 1,
+        parser=parse_detail,
     )
     if no_match(root, "자치법규"):
         raise NoResultError(f"no ordinance detail for ID={ordinance_id} MST={mst}")
