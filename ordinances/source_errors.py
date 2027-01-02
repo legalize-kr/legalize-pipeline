@@ -166,7 +166,7 @@ def select_batch(missing: list[dict], pending: dict[str, dict], limit: int) -> l
     retry = [r for r in missing if r.get(SERIAL) in pending]
     retry.sort(key=lambda r: pending[r[SERIAL]]["checked_at"])
     fresh = [r for r in missing if r.get(SERIAL) not in pending]
-    if limit == 1 and fresh and any(record.pop("fresh_next", False) for record in pending.values()):
+    if limit == 1 and fresh and any(record.get("fresh_next") for record in pending.values()):
         return fresh[:1]
     slots = min(len(retry), max(1, limit // 2, limit - len(fresh)))
     return retry[:slots] + fresh[:limit - slots]

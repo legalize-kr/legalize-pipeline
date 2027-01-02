@@ -494,8 +494,8 @@ def main() -> None:
     fetch_entries = missing_detail_entries(entries, retry_no_results=not args.history, rotate_no_results=full_history)
     missing_total = len(fetch_entries)
     unresolved = cache.load_unresolved() if full_history else {}
-    had_unresolved = bool(unresolved)
-    if had_unresolved:
+    previously_pending = set(unresolved)
+    if previously_pending:
         source_errors.reconcile(unresolved, entries)
     if args.max_new_details is not None:
         fetch_entries = source_errors.select_batch(fetch_entries, unresolved, args.max_new_details)
@@ -540,7 +540,7 @@ def main() -> None:
         finally:
             quota.flush()
         unresolved = cache.load_unresolved()
-    if not errors and full_history and (source_failures or had_unresolved):
+    if not errors and full_history and (source_failures or previously_pending):
         if source_failures:
             if not args.skip_quota_check:
                 ensure_headroom(expected_requests=1, corpus="ordinances")
@@ -553,12 +553,17 @@ def main() -> None:
                 verified = source_errors.verify(source_failures, entries, current, args.published_repo, quota.record_attempt)
             finally:
                 quota.flush()
-            if args.max_new_details == 1:
-                for serial in verified.keys() & unresolved.keys():
-                    verified[serial]["fresh_next"] = True
             unresolved.update(verified)
             checkpoint.clear_processed(set(verified))
         source_errors.reconcile(unresolved, entries)
+        if args.max_new_details == 1:
+            # Both EOF and CDATA failures must yield the only slot after a retry.
+            retried = previously_pending.intersection(r.get("자치법규일련번호") for r in fetch_entries)
+            for serial, record in unresolved.items():
+                if serial in retried:
+                    record["fresh_next"] = True
+                else:
+                    record.pop("fresh_next", None)
         cache.save_unresolved(unresolved)
     logger.info(
         "ordinance fetch done: cached=%s fetched=%s no_result=%s known_failures=%s unresolved_history=%s errors=%s",

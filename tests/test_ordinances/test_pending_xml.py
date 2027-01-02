@@ -79,7 +79,8 @@ def upstream(monkeypatch, tmp_path):
     def run(mode):
         if mode == "daily":
             return update.run(repo=repo, workers=1, commit=True)
-        extra = {"current": [], "history": ["--history"], "partial": ["--limit", "1"]}[mode]
+        extra = {"current": [], "history": ["--history"], "partial": ["--limit", "1"],
+                 "single": ["--history", "--max-new-details", "1"]}[mode]
         monkeypatch.setattr(sys, "argv", ["ordinances.fetch_cache", "--published-repo", str(repo), "--workers", "1", *extra])
         fetch_cache.main()
 
@@ -506,3 +507,14 @@ def test_alternate_matches_the_audited_title_despite_repeated_spaces(upstream):
     replies["ID:10"] = detail(NEW)
     assert run("daily")["committed"] == 2
     assert cache.get_detail("311", historical=True) == detail(NEW)
+
+
+def test_pending_xml_retries_leave_room_for_new_revisions_in_one_slot_batches(upstream):
+    run, _, _, calls, _, _ = upstream
+    run("single")
+    run("single")
+    assert calls.count("311") == 4 and cache.get_detail("410", historical=True) is None
+    run("single")
+    assert calls.count("311") == 4 and cache.get_detail("410", historical=True) == detail(CONTROL)
+    run("single")
+    assert calls.count("311") == 6 and "311" in cache.load_unresolved()
